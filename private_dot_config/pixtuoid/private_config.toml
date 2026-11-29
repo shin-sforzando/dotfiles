@@ -1,5 +1,5 @@
 last-seen-version = "0.23.0"
-theme = "tokyo-night"
+theme = "normal"
 audio = { muted = true }
 
 [[pets]]
