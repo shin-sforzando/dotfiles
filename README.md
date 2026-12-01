@@ -135,6 +135,8 @@ chezmoi apply
 #    would skip). Leave every other prompt at the bundled default.
 # d. Run it once, then allow AmbientDaily to access the Documents folder and
 #    iCloud Drive in the dialogs that follow.
+#    It writes day, week and month notes into Daily/<YYYY-MM>/ and their charts in
+#    _assets/ambient-daily/ (see TROUBLESHOOTING.md for the categories file).
 launchctl kickstart "gui/$(id -u)/jp.co.sforzando.ambient-daily"
 
 # 7. (macOS, optional) AgentDeck on the Ulanzi D200X deck

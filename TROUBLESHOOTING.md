@@ -798,13 +798,40 @@ mise exec node@lts -- npm install --global --prefix "${HOME}/.local/share/cz-emo
 1. Ambient Context の `control.sock` に `ingest_day` を送って KB 作成を依頼し、`KB/<日付>/manifest.md` で成否を判断する（KB が記録より新しければ依頼しない。`rejected` が残っていれば作り直しを強制する）。
 2. タイムライン（記録の見出し）・KB・保管庫のタグ一覧とノート名一覧を `claude -p --safe-mode --json-schema …` に渡し、決まった形の JSON を受け取る。
 3. JSON をスクリプトが Markdown に組み立て、Daily Note の `<!-- ambient-context:start -->` 〜 `end` の範囲だけを置き換える。
+4. すべての Daily Note について、「時間の使い方」の行から円グラフ・細切れ度・フロントマターの数値を AI なしで描き直す。
+5. 終わった週・月のうち直近 7 日と重なるものについて、週・月のノートを作る。既存の週・月のノートは、グラフと表だけを毎朝描き直す。
 
 設計の理由:
 
 - Ambient Context への依存は `read_timeline()` と `ensure_kb()` の 2 関数に閉じ込めている。記録ツールを替えるときはこの 2 つを差し替える。
 - 書式は AI ではなくスクリプトが決める。時刻は記録の境界に寄せ、太字・`#語`・裸の URL やメールアドレスは整形で取り除く。
 - Obsidian Linter に書き換えられない形で出す（`created`・`modified` を Linter と同じ形式で書き、H1 は日付、見出しは日本語か Title Case）。
-- 範囲の 2 行目 `<!-- ambient-daily: in=<ハッシュ> tags=… -->` に入力のハッシュとこのスクリプトが付けたタグを記録し、入力が同じなら AI を呼ばない。作り直すときは、このスクリプトが付けたタグだけを外す。
+- 範囲の 2 行目 `<!-- ambient-daily: in=<ハッシュ> out=<ハッシュ> tags=… -->` に入力のハッシュ・書いたときの管理範囲のハッシュ・このスクリプトが付けたタグを記録し、入力が同じなら AI を呼ばない。作り直すときは、このスクリプトが付けたタグだけを外す。
+- 管理範囲が `out` のハッシュと違えば「手で直した」とみなし、`--force` を付けない限り AI で作り直さない（ログに `edited by hand; left alone` と出る）。グラフと数値は手で直した行に追従する。
+
+### 時間の使い方のグラフ・週と月のノート
+
+- 分類は `~/.config/ambient-daily/categories.md`（ソースは `private_dot_config/ambient-daily/categories.md`）で決める。1 行 1 分類で `- 名前 · #色 · 定義`、並び順が凡例・表の列・フロントマターの順になる。
+  変えると直近 7 日のノートが次の朝に作り直され、それより前は `--force` で作り直すまで古い分類のまま残る（グラフでは一覧の後ろに灰色で数える）。
+- 分類ごとの時間は「時間の使い方」の区間の長さの合計。区間は重ならないようスクリプトが削る。
+- 細切れ度 = その日の記録（`Days/<日付>/apps.md` の見出し）で隣り合う見出しのアプリが変わった回数 ÷ 記録された時間（各見出しの長さの合計、0 分は 1 分）。記録が 1 時間未満の日は出さない。
+- グラフは保管庫の `_assets/ambient-daily/`（`ac-day-<日付>.svg`・`ac-week-<週>.svg`・`ac-month-<月>.svg`）。週と月のノートは日のノートと同じ月のフォルダに置く。週は `Daily/2026-11/2026-W48.md`（ISO 週、月曜始まり。月をまたぐ週は木曜日のある月に入る）、月は `Daily/2026-11/2026-11.md`。
+- 週・月のノートは終わった期間だけ作る。月は、月末の日を含む週が終わった翌朝に作る（月の要約は週の要約から書くため）。分類名は漢字など 2 文字に限る（それ以外の行は無視してログに出す）。要約の入力は、週は各日の概要と成果、月は各週の要約で、数値は含めない（分類を手で直しても要約は作り直さない）。
+
+```bash
+# 特定の週・月だけを作る（入力が同じでも作り直すなら --force、確認だけなら --dry-run）
+~/.local/bin/ambient-daily --week 2026-W48
+~/.local/bin/ambient-daily --month 2026-11
+
+# 分類を付け直すため、過去の Daily Note をすべて作り直す（今日は除く。1〜2 時間かかる）
+for d in $(ls ~/Documents/"Ambient Context"/Days); do
+  [ "$d" = "$(date +%F)" ] || ~/.local/bin/ambient-daily --date "$d" --force
+done
+
+# その後、週と月のノートをさかのぼって作る（週は月より先に）
+for w in $(seq 40 48); do ~/.local/bin/ambient-daily --week "2026-W$w"; done
+~/.local/bin/ambient-daily --month 2026-10
+```
 
 ### Daily Noteに書き込まれない
 
@@ -820,7 +847,7 @@ mise exec node@lts -- npm install --global --prefix "${HOME}/.local/share/cz-emo
 **診断:**
 
 ```bash
-# 正常に走った実行は毎回 "checked N days, generated M, skipped K, failed F" を 1 行残す。
+# 正常に走った実行は毎回 "checked N days, generated M, skipped K, failed F, …" を 1 行残す。
 # この行が増えていなければスクリプト自体が起動していない（許可ダイアログ待ちで止まっている等）
 tail -n 20 ~/Library/Logs/ambient-daily.log
 
