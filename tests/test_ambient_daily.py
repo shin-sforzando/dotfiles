@@ -13,6 +13,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import socketserver
 import subprocess
@@ -327,7 +328,7 @@ print(json.dumps(reply))
 
 PAYLOAD = {
     "narrative": [{"text": "午後は**Flipples**の定例で日程を詰めた", "range": "13:00-15:16"}],
-    "time_use": [{"range": "13:04-15:16", "label": "Flipples 定例", "apps": ["Wavebox"]}],
+    "time_use": [{"range": "13:04-15:16", "category": "会議", "label": "Flipples 定例", "apps": ["Wavebox"]}],
     "outcomes": [{"text": "[[Flipples]] 第2弾のスケジュールを確定 #1082", "range": "13:04-15:16"}],
     "open": [{"text": "Brinno動画消失の原因調査", "range": "15:20-15:25"}],
     "tags": ["Flipples", "#video", "Bad Tag!", "daily"],
@@ -427,9 +428,16 @@ class NormalizeTest(unittest.TestCase):
         note = ad.normalize(raw, self.blocks, Counter())
         self.assertEqual(note.narrative, [("午後はFlipplesの定例で日程を詰めた", "13:04-15:16")])
         self.assertEqual(note.outcomes, [("[[Flipples]] 第2弾のスケジュールを確定 #1082", "13:04-15:16")])
-        self.assertEqual(note.time_use, [("13:04-15:16", "Flipples 定例", ["Wavebox"])])
+        self.assertEqual(note.time_use, [("13:04-15:16", "会議", "Flipples 定例", ["Wavebox"])])
         self.assertEqual(note.open, [("Brinno動画消失の原因調査", "15:20-15:25")])
         self.assertEqual(note.tags, ["flipples", "video"])
+
+    def test_cited_line_holds_one_sentence(self):
+        # The vault guideline wants one sentence per line, and a cited line is
+        # one line, so a second sentence joins the first with a comma.
+        raw = dict(PAYLOAD, narrative=[{"text": "朝は調査した。昼は「済。」と書いた。", "range": "13:04-15:16"}])
+        note = ad.normalize(raw, self.blocks, Counter())
+        self.assertEqual(note.narrative, [("朝は調査した、昼は「済。」と書いた", "13:04-15:16")])
 
     def test_normalize_fails_without_narrative_or_time_use(self):
         raw = dict(PAYLOAD, narrative=[{"text": "x", "range": "garbage"}])
@@ -447,7 +455,7 @@ EXPECTED_SECTION = """<!-- ambient-context:start -->
 
 ### 時間の使い方
 
-- 13:04-15:16 Flipples 定例（Wavebox）
+- 13:04-15:16 会議: Flipples 定例（Wavebox）
 
 ### 成果
 
@@ -466,6 +474,8 @@ class RenderTest(unittest.TestCase):
 
     def test_render_section_layout(self):
         lines = ad.render_section(self.note(), "0123456789abcdef")
+        self.assertRegex(lines[1], r" out=[0-9a-f]{16} ")
+        lines[1] = re.sub(r" out=[0-9a-f]+", "", lines[1])
         self.assertEqual("\n".join(lines), EXPECTED_SECTION)
 
     def test_empty_optional_sections_are_left_out(self):
@@ -480,7 +490,267 @@ class RenderTest(unittest.TestCase):
     def test_meta_line_round_trips(self):
         line = ad.render_section(self.note(), "0123456789abcdef")[1]
         match = ad.META_RE.match(line)
-        self.assertEqual(match.groups(), ("0123456789abcdef", "flipples,video"))
+        self.assertEqual(match.group(1, 3), ("0123456789abcdef", "flipples,video"))
+        self.assertRegex(match.group(2), r"^[0-9a-f]{16}$")
+
+
+CATEGORIES_MD = """# Categories
+
+- 会議 · #e8590c · Meetings
+- 開発 · #1c7ed6 · Coding
+- 経営 · #2f9e44 · Running the company
+- 連絡 · #f08c00 · Talking to people
+- 執筆 · #ae3ec9 · Writing
+- 調査 · #0ca678 · Research
+- 制作 · #c2255c · Making things
+- 私用 · #868e96 · Private
+"""
+
+CLIP_APPS_MD = """## 09:00–11:00 · Ghostty · zsh
+"""
+
+
+class CategoryTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.path = self.root / "categories.md"
+        self.path.write_text(CATEGORIES_MD, encoding="utf-8")
+        self.cats = ad.read_categories(self.path)
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_schema_requires_category(self):
+        item = ad.build_schema(self.cats)["properties"]["time_use"]["items"]
+        self.assertEqual(item["properties"]["category"]["enum"], [c.name for c in self.cats])
+        self.assertIn("category", item["required"])
+
+    def test_categories_file_drives_schema(self):
+        self.path.write_text(
+            CATEGORIES_MD.replace("- 経営 · #2f9e44 · Running the company\n", "") + "- 事務 · #495057 · Paperwork\n",
+            encoding="utf-8",
+        )
+        cats = ad.read_categories(self.path)
+        enum = ad.build_schema(cats)["properties"]["time_use"]["items"]["properties"]["category"]["enum"]
+        self.assertNotIn("経営", enum)
+        self.assertEqual(enum[-1], "事務")
+        prompt = ad.build_prompt("{{CATEGORIES}}", dt.date(2026, 10, 5), [], "", Counter(), [], categories=cats)
+        self.assertIn("事務: Paperwork", prompt)
+        self.assertNotIn("経営", prompt)
+
+    def test_categories_default_when_missing(self):
+        cats = ad.read_categories(self.root / "missing.md")
+        self.assertEqual([c.name for c in cats], ["会議", "開発", "経営", "連絡", "執筆", "調査", "制作", "私用"])
+        self.assertTrue(all(c.color.startswith("#") and c.description for c in cats))
+
+    def test_category_name_must_be_two_non_ascii_characters(self):
+        text = CATEGORIES_MD + "- 移動中 · #495057 · Commuting\n- AI · #495057 · Agents\n"
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            cats = ad.read_categories_text(text)
+        self.assertEqual(len(cats), 8)
+        self.assertIn("移動中", err.getvalue())
+
+    def test_category_change_changes_hash(self):
+        blocks = ad.parse_timeline(APPS_MD)
+        before = ad.input_hash("t", blocks, "kb", "", ad.categories_text(self.cats))
+        changed = ad.read_categories_text(CATEGORIES_MD.replace("Meetings", "Calls"))
+        self.assertNotEqual(before, ad.input_hash("t", blocks, "kb", "", ad.categories_text(changed)))
+
+    def test_overlap_clipped(self):
+        raw = dict(
+            PAYLOAD,
+            time_use=[
+                {"range": "09:00-10:00", "category": "開発", "label": "A", "apps": []},
+                {"range": "09:30-11:00", "category": "会議", "label": "B", "apps": []},
+                {"range": "10:30-10:45", "category": "連絡", "label": "C", "apps": []},
+            ],
+            narrative=[{"text": "x", "range": "09:00-10:00"}],
+        )
+        note = ad.normalize(raw, ad.parse_timeline(CLIP_APPS_MD), Counter(), categories=self.cats)
+        self.assertEqual([(r, c) for r, c, _, _ in note.time_use], [("09:00-10:00", "開発"), ("10:00-11:00", "会議")])
+
+    def test_unknown_category_dropped(self):
+        raw = dict(
+            PAYLOAD,
+            time_use=PAYLOAD["time_use"]
+            + [{"range": "15:20-15:25", "category": "雑務", "label": "片付け", "apps": []}],
+        )
+        note = ad.normalize(raw, ad.parse_timeline(APPS_MD), Counter(), categories=self.cats)
+        self.assertEqual([c for _, c, _, _ in note.time_use], ["会議"])
+
+    def test_render_time_use_line(self):
+        raw = dict(PAYLOAD, time_use=[{"range": "13:00-15:16", "category": "会議", "label": "定例", "apps": ["Zoom"]}])
+        note = ad.normalize(raw, ad.parse_timeline(APPS_MD), Counter())
+        self.assertIn("- 13:04-15:16 会議: 定例（Zoom）", ad.render_section(note, "0" * 16))
+
+    def test_relink_keeps_category(self):
+        polish = ad.make_polish({"Flipples": "Flipples"}, ad.Glossary(), "")
+        section = ["### 時間の使い方", "- 13:04-15:16 会議: Flipples 定例（Flipples）"]
+        out = ad.relink_section([ad.START_MARKER, *section, ad.END_MARKER], polish)
+        self.assertIn("- 13:04-15:16 会議: [[Flipples]] 定例（Flipples）", out)
+
+    def test_legacy_line_without_category_relinks(self):
+        polish = ad.make_polish({"Flipples": "Flipples"}, ad.Glossary(), "")
+        body = [ad.START_MARKER, "### 時間の使い方", "- 13:04-15:16 AI: Flipples 定例（Flipples）", ad.END_MARKER]
+        self.assertIn("- 13:04-15:16 AI: [[Flipples]] 定例（Flipples）", ad.relink_section(body, polish))
+
+
+def block(start: int, end: int, app: str):
+    return ad.Block(start, end, app, "")
+
+
+def write_day_note(cfg, date: dt.date, time_use_lines: list[str]) -> Path:
+    path = cfg.note_path(date)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    body = [ad.START_MARKER, "", "## Ambient Context", "", "x 13:04-15:16", "", "### 時間の使い方", ""]
+    path.write_text("\n".join([f"# {date}", "", *body, *time_use_lines, "", ad.END_MARKER, ""]), encoding="utf-8")
+    return path
+
+
+class MetricsTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.cfg = make_config(self.root)
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_fragmentation_counts_app_changes(self):
+        blocks = [block(0, 30, "A"), block(30, 60, "A"), block(60, 90, "B"), block(100, 120, "A")]
+        self.assertEqual(round(ad.fragmentation(blocks), 1), 1.1)
+
+    def test_zero_length_block_counts_one_minute(self):
+        blocks = [block(0, 59, "A"), block(600, 600, "B")]
+        self.assertAlmostEqual(ad.fragmentation(blocks), 1.0)
+
+    def test_fragmentation_none_under_one_hour(self):
+        self.assertIsNone(ad.fragmentation([block(0, 30, "A"), block(30, 59, "B")]))
+
+    def test_minutes_cross_midnight(self):
+        m = ad.metrics_from_note([("23:15-00:02", "開発", "夜", [])], [])
+        self.assertEqual(m.minutes["開発"], 47)
+
+    def test_minutes_cover_all_categories(self):
+        m = ad.metrics_from_note([("13:00-14:00", "会議", "定例", [])], [])
+        self.assertEqual(list(m.minutes), [c.name for c in ad.DEFAULT_CATEGORIES])
+        self.assertEqual(m.minutes["会議"], 60)
+        self.assertEqual(m.minutes["私用"], 0)
+        self.assertIsNone(m.fragmentation)
+
+    def test_hand_edited_overlap_counted_once(self):
+        m = ad.metrics_from_note([("10:00-12:00", "会議", "a", []), ("11:00-12:00", "開発", "b", [])], [])
+        self.assertEqual((m.minutes["会議"], m.minutes["開発"]), (120, 0))
+
+    def test_old_category_still_counted(self):
+        write_day_note(
+            self.cfg, dt.date(2026, 10, 5), ["- 10:00-10:30 事務: 書類（Preview）", "- 11:00-12:00 会議: 定例"]
+        )
+        m = ad.read_day_metrics(self.cfg, dt.date(2026, 10, 5))
+        self.assertEqual(m.minutes["事務"], 30)
+        self.assertEqual(m.minutes["会議"], 60)
+        self.assertEqual(list(m.minutes)[-1], "事務")
+
+    def test_read_day_metrics_legacy_note_is_none(self):
+        write_day_note(self.cfg, dt.date(2026, 10, 5), ["- 10:00-10:30 書類の整理（Preview）"])
+        self.assertIsNone(ad.read_day_metrics(self.cfg, dt.date(2026, 10, 5)))
+        self.assertIsNone(ad.read_day_metrics(self.cfg, dt.date(2026, 10, 6)))
+
+    def test_read_day_metrics_uses_the_capture(self):
+        apps = self.cfg.ac_root / "Days" / "2026-10-05" / "apps.md"
+        apps.parent.mkdir(parents=True)
+        apps.write_text("## 09:00–10:00 · A · x\n\n## 10:00–11:00 · B · y\n", encoding="utf-8")
+        write_day_note(self.cfg, dt.date(2026, 10, 5), ["- 09:00-11:00 開発: 実装"])
+        self.assertEqual(ad.read_day_metrics(self.cfg, dt.date(2026, 10, 5)).fragmentation, 0.5)
+
+
+def metrics(frag=12.0, **minutes):
+    base = {c.name: 0 for c in ad.DEFAULT_CATEGORIES}
+    base.update(minutes)
+    return ad.DayMetrics(base, frag)
+
+
+class ChartTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cfg = make_config(Path(self.tmp.name))
+        self.cats = list(ad.DEFAULT_CATEGORIES)
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_donut_has_slice_per_nonzero_category_and_total(self):
+        svg = ad.donut_svg(metrics(会議=120, 開発=210), self.cats)
+        self.assertEqual(svg.count('class="slice"'), 2)
+        self.assertIn(">5.5h<", svg)
+        self.assertIn(">会議 2.0h<", svg)
+        self.assertNotIn("経営", svg)
+
+    def test_donut_single_category_is_a_full_ring(self):
+        svg = ad.donut_svg(metrics(開発=60), self.cats)
+        self.assertEqual(svg.count('class="slice"'), 1)
+
+    def test_donut_all_zero_draws_empty_ring(self):
+        svg = ad.donut_svg(metrics(), self.cats)
+        self.assertEqual(svg.count('class="slice"'), 0)
+        self.assertIn('class="ring"', svg)
+
+    def test_unlisted_category_drawn_gray(self):
+        m = metrics(会議=60)
+        m.minutes["事務"] = 30
+        svg = ad.donut_svg(m, self.cats)
+        self.assertGreater(svg.index(">事務 0.5h<"), svg.index(">会議 1.0h<"))
+        self.assertIn(f'fill="{ad.UNLISTED_COLOR}"', svg)
+
+    def test_week_svg_seven_columns_and_line_gap(self):
+        start = dt.date(2026, 11, 23)
+        days = [(start + dt.timedelta(days=i), None if i == 2 else metrics(会議=60 * i)) for i in range(7)]
+        svg = ad.week_svg(days, self.cats)
+        for label in "月火水木金土日":
+            self.assertEqual(svg.count(f">{label}<"), 1)
+        self.assertEqual(svg.count('class="frag"'), 2)
+
+    def test_heat_level_thresholds(self):
+        # Development time per day: median 1.4h and max 11.4h over 2026-10/11.
+        cases = {None: -1, 0: 0, 59: 1, 60: 2, 179: 2, 180: 3, 359: 3, 360: 4}
+        for minutes, level in cases.items():
+            self.assertEqual(ad.heat_level(minutes), level, minutes)
+
+    def test_month_grid_skips_outside_days(self):
+        days = {dt.date(2026, 12, 1) + dt.timedelta(days=i): metrics(開発=30) for i in range(31)}
+        svg = ad.month_svg(dt.date(2026, 12, 1), days)
+        self.assertEqual(svg.count('class="day"'), 31)
+        self.assertNotIn(">30</text><title>2026-11-30", svg)
+        self.assertIn("<title>2026-12-31", svg)
+
+    def test_month_calendar_shows_development_in_green(self):
+        # The user's main work is development; the calendar shades by it in
+        # GitHub-like green, apart from the 開発 category color.
+        days = {dt.date(2026, 11, 2): metrics(開発=400, 会議=300), dt.date(2026, 11, 3): metrics(会議=300)}
+        svg = ad.month_svg(dt.date(2026, 11, 1), days)
+        self.assertIn('fill="#2da44e" fill-opacity="1.0"><title>2026-11-02 開発 6.7h', svg)
+        # No development is an empty gray cell, as on GitHub, not a faint green.
+        self.assertIn(f'fill="{ad.INK}" fill-opacity="0.12"><title>2026-11-03 開発 0.0h', svg)
+        self.assertIn(">開発の時間（灰色の点線は記録なし）<", svg)
+        self.assertIn(">6h+<", svg)
+        self.assertNotIn("#1c7ed6", svg)
+
+    def test_svg_text_uses_hiragino(self):
+        week = [(dt.date(2026, 11, 23) + dt.timedelta(days=i), metrics()) for i in range(7)]
+        for svg in (
+            ad.donut_svg(metrics(), self.cats),
+            ad.week_svg(week, self.cats),
+            ad.month_svg(dt.date(2026, 11, 1), {}),
+        ):
+            self.assertIn('font-family="Hiragino Sans"', svg.split(">", 1)[0])
+
+    def test_svg_unchanged_not_rewritten(self):
+        self.assertTrue(ad.write_asset(self.cfg, "ac-day-2026-10-05.svg", "<svg/>"))
+        path = self.cfg.assets_dir / "ac-day-2026-10-05.svg"
+        os.utime(path, (0, 0))
+        self.assertFalse(ad.write_asset(self.cfg, "ac-day-2026-10-05.svg", "<svg/>"))
+        self.assertEqual(path.stat().st_mtime, 0)
+        self.assertEqual(path.parent, self.cfg.vault / "_assets" / "ambient-daily")
+
+    def test_write_asset_dry_run_writes_nothing(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertTrue(ad.write_asset(self.cfg, "x.svg", "<svg/>", dry_run=True))
+        self.assertFalse((self.cfg.assets_dir / "x.svg").exists())
 
 
 LEGACY_NOTE = """---
@@ -530,9 +800,25 @@ class WriteTest(unittest.TestCase):
 
     def test_new_note_layout(self):
         text = ad.compose(None, self.date, self.section, ["flipples"], NOW, touch=True)
-        head = f"---\ncreated: {NOW}\nmodified: {NOW}\ntags:\n  - daily\n  - ambient-context\n  - flipples\n---\n\n# 2026-10-01\n\n"
+        head = f"---\ncreated: {NOW}\ntags:\n  - daily\n  - ambient-context\n  - flipples\nmodified: {NOW}\n---\n\n# 2026-10-01\n\n"
         self.assertTrue(text.startswith(head + "<!-- ambient-context:start -->\n"))
         self.assertTrue(text.endswith("<!-- ambient-context:end -->\n"))
+
+    def test_frontmatter_follows_vault_guideline_order(self):
+        # Obsidian Writing Guidelines: created, tags, modified; the numbers come last.
+        text = ad.compose(None, self.date, self.section, [], NOW, touch=True, metrics={"ac-会議": 60})
+        self.assertTrue(
+            text.startswith(
+                f"---\ncreated: {NOW}\ntags:\n  - daily\n  - ambient-context\nmodified: {NOW}\nac-会議: 60\n---\n"
+            )
+        )
+        old = f"---\ncreated: {NOW}\nmodified: 2026-01-01 00:00:00+09:00\ntags:\n  - daily\nac-会議: 1\n---\n\n# 2026-10-01\n"
+        text = ad.compose(old, self.date, self.section, [], NOW, touch=True, metrics={"ac-会議": 60})
+        self.assertTrue(
+            text.startswith(
+                f"---\ncreated: {NOW}\ntags:\n  - daily\n  - ambient-context\nmodified: {NOW}\nac-会議: 60\n---\n"
+            )
+        )
 
     def test_legacy_note_keeps_handwriting_and_linter_keys(self):
         text = ad.compose(LEGACY_NOTE, self.date, self.section, ["flipples"], NOW, touch=True)
@@ -606,6 +892,299 @@ class WriteTest(unittest.TestCase):
             ["markdownlint-cli2", "Daily/**/*.md"], cwd=self.cfg.vault, capture_output=True, text=True
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+class DailyChartTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(dir="/tmp")
+        self.root = Path(self.tmp.name)
+        self.cfg = make_config(self.root)
+        self.fake = FakeClaude(self.root)
+        self.cfg.claude = str(self.fake.path)
+        self.cfg.prompt_file.write_text("{{DATE}}\n{{TIMELINE}}\n", encoding="utf-8")
+        self.cfg.daily_dir.mkdir(parents=True)
+        self.date = dt.date(2026, 10, 5)
+        apps = self.cfg.ac_root / "Days" / "2026-10-05" / "apps.md"
+        apps.parent.mkdir(parents=True)
+        apps.write_text(APPS_MD, encoding="utf-8")
+        write_kb(self.cfg.ac_root / "KB" / "2026-10-05")
+        self.path = self.cfg.note_path(self.date)
+        self.stderr = contextlib.redirect_stderr(io.StringIO())
+        self.log = self.stderr.__enter__()
+        self.addCleanup(self.tmp.cleanup)
+
+    def tearDown(self):
+        self.stderr.__exit__(None, None, None)
+
+    def note(self):
+        return ad.normalize(PAYLOAD, ad.parse_timeline(APPS_MD), Counter())
+
+    def hand_edit(self, old: str, new: str) -> None:
+        text = self.path.read_text(encoding="utf-8")
+        self.assertIn(old, text)
+        self.path.write_text(text.replace(old, new), encoding="utf-8")
+
+    def test_section_embeds_chart_before_time_use(self):
+        lines = ad.render_section(self.note(), "0" * 16, metrics(17.3, 会議=132), "ac-day-2026-10-06.svg")
+        index = lines.index("### 時間の使い方")
+        self.assertEqual(lines[index - 4 : index], ["![[ac-day-2026-10-06.svg]]", "", "細切れ度 17.3 回/時", ""])
+
+    def test_fragmentation_line_omitted_when_none(self):
+        lines = ad.render_section(self.note(), "0" * 16, metrics(None, 会議=132), "ac-day-2026-10-06.svg")
+        self.assertFalse(any(line.startswith("細切れ度") for line in lines))
+        self.assertIn("![[ac-day-2026-10-06.svg]]", lines)
+
+    def test_frontmatter_metrics_written_and_replaced(self):
+        section = ad.render_section(self.note(), "0" * 16)
+        first = ad.compose(
+            LEGACY_NOTE,
+            self.date,
+            section,
+            ["flipples"],
+            NOW,
+            True,
+            ad.frontmatter_metrics(metrics(会議=60), self.cats()),
+        )
+        second = ad.compose(
+            first,
+            self.date,
+            section,
+            ["flipples"],
+            NOW,
+            True,
+            ad.frontmatter_metrics(metrics(5.0, 会議=90), self.cats()),
+        )
+        self.assertEqual(second.count("ac-会議:"), 1)
+        self.assertIn("ac-会議: 90\n", second)
+        self.assertIn("ac-細切れ度: 5.0\n", second)
+        self.assertIn("created: 2026-10-05 13:02:16+09:00\n", second)
+        self.assertIn("  - personal\n", second)
+        frontmatter = second.split("---\n")[1].splitlines()
+        self.assertEqual(frontmatter[0], "created: 2026-10-05 13:02:16+09:00")
+        # Guideline order: modified follows the tag list, the numbers follow modified.
+        modified = frontmatter.index(f"modified: {NOW}")
+        self.assertTrue(frontmatter[modified - 1].startswith("  - "))
+        self.assertTrue(frontmatter[modified + 1].startswith("ac-"))
+
+    def cats(self):
+        return list(ad.DEFAULT_CATEGORIES)
+
+    def test_process_day_writes_asset(self):
+        self.assertEqual(ad.process_day(self.cfg, self.date), "generated")
+        asset = self.cfg.vault / "_assets" / "ambient-daily" / "ac-day-2026-10-05.svg"
+        self.assertTrue(asset.exists())
+        text = self.path.read_text(encoding="utf-8")
+        self.assertIn("![[ac-day-2026-10-05.svg]]", text)
+        self.assertIn("ac-会議: 132\n", text)
+
+    def test_relink_keeps_embed_and_metrics_line(self):
+        ad.process_day(self.cfg, self.date)
+        before = [
+            line for line in self.path.read_text(encoding="utf-8").splitlines() if "![[" in line or "細切れ度 " in line
+        ]
+        self.assertEqual(len(before), 2)
+        ad.relink_day(self.cfg, self.date, {"Flipples": "Flipples"}, ad.Glossary())
+        after = [
+            line for line in self.path.read_text(encoding="utf-8").splitlines() if "![[" in line or "細切れ度 " in line
+        ]
+        self.assertEqual(before, after)
+        _, body = ad.split_frontmatter(self.path.read_text(encoding="utf-8"))
+        self.assertFalse(ad.is_hand_edited(body))
+
+    def test_hand_edited_note_not_regenerated(self):
+        ad.process_day(self.cfg, self.date)
+        self.hand_edit("会議: Flipples 定例", "経営: Flipples 定例")
+        self.cfg.prompt_file.write_text("{{DATE}}\nchanged\n{{TIMELINE}}\n", encoding="utf-8")
+        ad.process_day(self.cfg, self.date)
+        self.assertEqual(len(self.fake.calls()), 1)
+        self.assertIn("経営: Flipples 定例", self.path.read_text(encoding="utf-8"))
+        self.assertIn("edited by hand; left alone (use --force to regenerate)", self.log.getvalue())
+        self.assertEqual(ad.process_day(self.cfg, self.date, force=True), "generated")
+        self.assertEqual(len(self.fake.calls()), 2)
+
+    def test_refresh_day_follows_hand_edit(self):
+        ad.process_day(self.cfg, self.date)
+        self.hand_edit("会議: Flipples 定例", "経営: Flipples 定例")
+        ad.refresh_day(self.cfg, self.date)
+        text = self.path.read_text(encoding="utf-8")
+        self.assertIn("ac-経営: 132\n", text)
+        self.assertIn("ac-会議: 0\n", text)
+        self.assertIn("- 13:04-15:16 経営: Flipples 定例（Wavebox）", text)
+        svg = (self.cfg.assets_dir / "ac-day-2026-10-05.svg").read_text(encoding="utf-8")
+        self.assertIn(">経営 2.2h<", svg)
+        self.assertEqual(ad.refresh_day(self.cfg, self.date), "skipped")
+
+    def test_refresh_day_does_not_mark_as_generated(self):
+        ad.process_day(self.cfg, self.date)
+        self.hand_edit("会議: Flipples 定例", "経営: Flipples 定例")
+        ad.refresh_day(self.cfg, self.date)
+        _, body = ad.split_frontmatter(self.path.read_text(encoding="utf-8"))
+        self.assertTrue(ad.is_hand_edited(body))
+
+    def test_generated_note_is_not_hand_edited(self):
+        ad.process_day(self.cfg, self.date)
+        _, body = ad.split_frontmatter(self.path.read_text(encoding="utf-8"))
+        self.assertFalse(ad.is_hand_edited(body))
+        self.assertFalse(ad.is_hand_edited(["<!-- ambient-daily: in=0123456789abcdef tags=x -->"]))
+
+    def test_main_refreshes_every_note_without_calling_claude(self):
+        ad.process_day(self.cfg, self.date)
+        self.hand_edit("会議: Flipples 定例", "経営: Flipples 定例")
+        self.assertEqual(ad.main([], cfg=self.cfg, today=dt.date(2026, 10, 30)), 0)
+        self.assertIn("ac-経営: 132\n", self.path.read_text(encoding="utf-8"))
+        self.assertEqual(len(self.fake.calls()), 1)
+
+
+SUMMARY = {"paragraphs": ["会議が火曜に集中し、**開発**が細切れになった", "金曜に持ち直した"]}
+
+
+class PeriodTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(dir="/tmp")
+        self.root = Path(self.tmp.name)
+        self.cfg = make_config(self.root)
+        self.fake = FakeClaude(self.root, SUMMARY)
+        self.cfg.claude = str(self.fake.path)
+        self.cfg.prompt_file.write_text("day", encoding="utf-8")
+        for name in ("week-prompt.md", "month-prompt.md"):
+            (self.root / name).write_text("{{PERIOD}}\n{{SOURCE}}\n{{METRICS}}\n{{GLOSSARY}}\n", encoding="utf-8")
+        (self.cfg.ac_root / "Days").mkdir(parents=True)
+        self.cfg.daily_dir.mkdir(parents=True)
+        self.week = ad.parse_period("week", "2026-W48")
+        self.stderr = contextlib.redirect_stderr(io.StringIO())
+        self.log = self.stderr.__enter__()
+        self.addCleanup(self.tmp.cleanup)
+
+    def tearDown(self):
+        self.stderr.__exit__(None, None, None)
+
+    def fill_week(self, skip: tuple = ()) -> None:
+        for offset in range(7):
+            date = self.week.start + dt.timedelta(days=offset)
+            if offset not in skip:
+                write_day_note(self.cfg, date, [f"- 10:00-11:00 会議: 定例{offset}", "- 11:00-13:00 開発: 実装"])
+
+    def week_text(self) -> str:
+        return self.cfg.period_path(self.week).read_text(encoding="utf-8")
+
+    def test_due_periods_only_finished_overlapping_window(self):
+        due = ad.due_periods(self.cfg, dt.date(2026, 12, 2))
+        self.assertEqual([p.name for p in due], ["2026-W48"])
+        self.assertEqual((due[0].start, due[0].end), (dt.date(2026, 11, 23), dt.date(2026, 11, 29)))
+        self.assertEqual([p.name for p in ad.due_periods(self.cfg, dt.date(2026, 11, 26))], ["2026-W47"])
+
+    def test_month_waits_for_the_week_holding_its_last_day(self):
+        # 2026-11-30 is a Monday, so November is summarized once W49 (to 12-06) is done.
+        self.assertNotIn("2026-11", [p.name for p in ad.due_periods(self.cfg, dt.date(2026, 12, 6))])
+        self.assertEqual([p.name for p in ad.due_periods(self.cfg, dt.date(2026, 12, 7))], ["2026-W49", "2026-11"])
+        # 2026-05-31 is a Sunday: the month is due the next morning.
+        self.assertIn("2026-05", [p.name for p in ad.due_periods(self.cfg, dt.date(2026, 6, 1))])
+        # The run on 12-07 was missed; 12-13 still sees November (its last week ended 12-06).
+        self.assertIn("2026-11", [p.name for p in ad.due_periods(self.cfg, dt.date(2026, 12, 13))])
+
+    def test_week_53_spans_years(self):
+        week = ad.parse_period("week", "2026-W53")
+        self.assertEqual((week.start, week.end), (dt.date(2026, 12, 28), dt.date(2027, 1, 3)))
+        # Period notes sit with the days in Daily/<month>/; a week goes to the month
+        # holding its Thursday, the same rule that gives an ISO week its year.
+        self.assertEqual(self.cfg.period_path(week), self.cfg.daily_dir / "2026-12" / "2026-W53.md")
+        self.assertEqual(
+            self.cfg.period_path(ad.parse_period("week", "2026-W49")), self.cfg.daily_dir / "2026-12" / "2026-W49.md"
+        )
+        self.assertEqual(
+            self.cfg.period_path(ad.parse_period("week", "2026-W48")), self.cfg.daily_dir / "2026-11" / "2026-W48.md"
+        )
+        self.assertEqual(
+            self.cfg.period_path(ad.parse_period("month", "2026-11")), self.cfg.daily_dir / "2026-11" / "2026-11.md"
+        )
+        self.assertEqual(ad.period_of("week", dt.date(2027, 1, 2)).name, "2026-W53")
+
+    def test_week_with_missing_day_renders_gaps(self):
+        self.fill_week(skip=(2,))
+        self.assertEqual(ad.process_period(self.cfg, self.week), "generated")
+        self.assertIn("| 11/25（水） | — | — | — | — | — | — | — | — | — |", self.week_text())
+
+    def test_period_skipped_when_inputs_unchanged(self):
+        self.fill_week()
+        self.assertEqual(ad.process_period(self.cfg, self.week), "generated")
+        self.assertEqual(ad.process_period(self.cfg, self.week), "skipped")
+        self.assertEqual(len(self.fake.calls()), 1)
+
+    def test_period_without_any_day_is_skipped(self):
+        self.assertEqual(ad.process_period(self.cfg, self.week), "skipped")
+        self.assertEqual(self.fake.calls(), [])
+
+    def test_period_section_layout(self):
+        self.fill_week()
+        ad.process_period(self.cfg, self.week)
+        text = self.week_text()
+        self.assertIn("\n# 2026-W48\n", text)
+        self.assertIn("## 要約\n\n会議が火曜に集中し、開発が細切れになった\n\n金曜に持ち直した\n", text)
+        self.assertIn("## 時間の使い方\n\n![[ac-week-2026-W48.svg]]\n", text)
+        self.assertIn("| 日付 | 会議 | 開発 | 経営 | 連絡 | 執筆 | 調査 | 制作 | 私用 | 細切れ度 |", text)
+        self.assertIn("| 11/23（月） | 1.0h | 2.0h | 0.0h |", text)
+        self.assertIn("## Daily Notes\n\n- [[2026-11-23]]\n", text)
+        self.assertIn("  - weekly\n  - ambient-context\n", text)
+        self.assertTrue((self.cfg.assets_dir / "ac-week-2026-W48.svg").exists())
+        month = ad.parse_period("month", "2026-11")
+        self.assertEqual(ad.process_period(self.cfg, month), "generated")
+        mtext = self.cfg.period_path(month).read_text(encoding="utf-8")
+        self.assertIn("![[ac-month-2026-11.svg]]", mtext)
+        self.assertIn("## Weekly Notes\n\n- [[2026-W44]]\n- [[2026-W45]]\n", mtext)
+        self.assertIn("- [[2026-W48]]\n", mtext)
+        self.assertIn("2026-W48\n会議が火曜に集中し", self.fake.calls()[-1]["stdin"])
+
+    def test_summary_is_one_sentence_per_line(self):
+        self.assertEqual(
+            ad.split_sentences("火曜に会議が続いた。金曜は（理由は不明。）休んだ。土曜は「済。」と書いた。残り"),
+            ["火曜に会議が続いた。", "金曜は（理由は不明。）休んだ。", "土曜は「済。」と書いた。", "残り"],
+        )
+        section = ad.render_period_section("0" * 16, ["A した。B した。", "C した。"], [])
+        self.assertIn("## 要約\n\nA した。\nB した。\n\nC した。\n", "\n".join(section))
+
+    def test_week_columns_add_unlisted_category(self):
+        self.fill_week()
+        write_day_note(self.cfg, self.week.start, ["- 10:00-11:00 事務: 書類"])
+        ad.process_period(self.cfg, self.week)
+        self.assertIn("| 私用 | 事務 | 細切れ度 |", self.week_text())
+
+    def test_main_week_and_month_flags(self):
+        self.fill_week()
+        self.assertEqual(ad.main(["--week", "2026-W48"], cfg=self.cfg, today=dt.date(2027, 1, 1)), 0)
+        self.assertTrue(self.cfg.period_path(self.week).exists())
+        self.assertEqual(len(self.fake.calls()), 1)
+        self.assertEqual(ad.main(["--month", "2026-11"], cfg=self.cfg, today=dt.date(2027, 1, 1)), 0)
+        self.assertTrue((self.cfg.daily_dir / "2026-11" / "2026-11.md").exists())
+        self.assertEqual(len(self.fake.calls()), 2)
+        self.assertFalse((self.cfg.daily_dir / "2026-11" / "2026-W47.md").exists())
+        self.assertEqual([p.name for p in ad.period_notes(self.cfg)], ["2026-W48", "2026-11"])
+
+    def test_old_period_charts_follow_hand_edit(self):
+        self.fill_week()
+        ad.process_period(self.cfg, self.week)
+        summary = self.week_text().split("## 時間の使い方")[0]
+        note = self.cfg.note_path(self.week.start)
+        note.write_text(note.read_text(encoding="utf-8").replace("会議: 定例0", "経営: 定例0"), encoding="utf-8")
+        self.assertEqual(ad.main([], cfg=self.cfg, today=dt.date(2027, 3, 1)), 0)
+        text = self.week_text()
+        self.assertIn("| 11/23（月） | 0.0h | 2.0h | 1.0h |", text)
+        self.assertEqual(text.split("## 時間の使い方")[0].split("---\n", 2)[2], summary.split("---\n", 2)[2])
+        self.assertIn(">経営<", (self.cfg.assets_dir / "ac-week-2026-W48.svg").read_text(encoding="utf-8"))
+        self.assertEqual(len(self.fake.calls()), 1)
+
+    def test_hand_edited_period_note_not_regenerated(self):
+        self.fill_week()
+        ad.process_period(self.cfg, self.week)
+        path = self.cfg.period_path(self.week)
+        path.write_text(self.week_text().replace("金曜に持ち直した", "金曜は休んだ"), encoding="utf-8")
+        note = self.cfg.note_path(self.week.start)
+        note.write_text(note.read_text(encoding="utf-8").replace("x 13:04-15:16", "y 13:04-15:16"), encoding="utf-8")
+        ad.process_period(self.cfg, self.week)
+        self.assertIn("金曜は休んだ", self.week_text())
+        self.assertEqual(len(self.fake.calls()), 1)
+        self.assertIn("edited by hand; left alone (use --force to regenerate)", self.log.getvalue())
+        self.assertEqual(ad.process_period(self.cfg, self.week, force=True), "generated")
+        self.assertNotIn("金曜は休んだ", self.week_text())
 
 
 GLOSSARY_MD = """# glossary
@@ -736,9 +1315,12 @@ class LinkAndWordingTest(unittest.TestCase):
         self.assertEqual(tags, ["claude", "github"])
 
     def test_normalize_polishes_every_text_but_not_apps(self):
-        raw = dict(PAYLOAD, time_use=[{"range": "13:04-15:16", "label": "Flipples Mtg", "apps": ["Flipples"]}])
+        raw = dict(
+            PAYLOAD,
+            time_use=[{"range": "13:04-15:16", "category": "会議", "label": "Flipples Mtg", "apps": ["Flipples"]}],
+        )
         note = ad.normalize(raw, ad.parse_timeline(APPS_MD), Counter(), self.polish)
-        self.assertEqual(note.time_use, [("13:04-15:16", "[[Flipples]] 打ち合わせ", ["Flipples"])])
+        self.assertEqual(note.time_use, [("13:04-15:16", "会議", "[[Flipples]] 打ち合わせ", ["Flipples"])])
         self.assertEqual(note.narrative, [("午後は[[Flipples]]の定例で日程を詰めた", "13:04-15:16")])
 
 
@@ -751,7 +1333,7 @@ class RelinkTest(unittest.TestCase):
         self.date = dt.date(2026, 10, 1)
         raw = dict(
             PAYLOAD,
-            time_use=[{"range": "13:04-15:16", "label": "Flipples 定例", "apps": ["Flipples"]}],
+            time_use=[{"range": "13:04-15:16", "category": "会議", "label": "Flipples 定例", "apps": ["Flipples"]}],
             open=[{"text": "[[Dropbox]]のプラン検討", "range": "15:20-15:25"}],
         )
         # Written without links, as a note made before the vault note existed.
@@ -770,9 +1352,9 @@ class RelinkTest(unittest.TestCase):
         self.assertEqual(ad.relink_day(self.cfg, self.date, {"Flipples": "Flipples"}, ad.Glossary()), "generated")
         text = self.path.read_text(encoding="utf-8")
         self.assertIn("午後は[[Flipples]]の定例で日程を詰めた 13:04-15:16", text)
-        self.assertIn("- 13:04-15:16 [[Flipples]] 定例（Flipples）", text)
+        self.assertIn("- 13:04-15:16 会議: [[Flipples]] 定例（Flipples）", text)
         self.assertIn("- [ ] Dropboxのプラン検討 15:20-15:25", text)
-        self.assertIn("<!-- ambient-daily: in=0123456789abcdef tags=flipples,video -->", text)
+        self.assertRegex(text, r"<!-- ambient-daily: in=0123456789abcdef out=[0-9a-f]{16} tags=flipples,video -->")
         self.assertEqual(before.count("\n"), text.count("\n"))
 
     def test_relink_is_idempotent(self):
@@ -918,6 +1500,8 @@ class ReviewFixesTest(unittest.TestCase):
         self.assertIn("would write", self.log.getvalue())
 
     def test_bare_email_is_wrapped(self):
+        # A kana or kanji right before the address is a word character to \\w.
+        self.assertEqual(ad.clean_text("宛先natsuki@example.co.jpに送った"), "宛先<natsuki@example.co.jp>に送った")
         self.assertEqual(ad.clean_text("連絡先 a.b@example.co.jp へ"), "連絡先 <a.b@example.co.jp> へ")
         self.assertEqual(ad.clean_text("<a@example.com>"), "<a@example.com>")
         self.assertEqual(ad.clean_text("https://e.com/u@x.com"), "<https://e.com/u@x.com>")
@@ -940,8 +1524,14 @@ class ReviewFixesTest(unittest.TestCase):
 class PromptFileTest(unittest.TestCase):
     def test_prompt_has_every_placeholder(self):
         text = (ROOT / "private_dot_config/ambient-daily/note-prompt.md").read_text(encoding="utf-8")
-        for placeholder in ("{{DATE}}", "{{TIMELINE}}", "{{KB}}", "{{TAGS}}", "{{NOTES}}"):
+        for placeholder in ("{{DATE}}", "{{TIMELINE}}", "{{KB}}", "{{TAGS}}", "{{NOTES}}", "{{CATEGORIES}}"):
             self.assertIn(placeholder, text)
+
+    def test_period_prompts_have_every_placeholder(self):
+        for name in ("week-prompt.md", "month-prompt.md"):
+            text = (ROOT / "private_dot_config/ambient-daily" / name).read_text(encoding="utf-8")
+            for placeholder in ("{{PERIOD}}", "{{SOURCE}}", "{{METRICS}}", "{{GLOSSARY}}"):
+                self.assertIn(placeholder, text, name)
 
 
 if __name__ == "__main__":

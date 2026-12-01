@@ -20,6 +20,7 @@ import datetime as dt
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import socket
@@ -31,6 +32,7 @@ from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from xml.sax.saxutils import escape
 
 HOME = Path.home()
 HEADING_RE = re.compile(r"^## (\d{2}):(\d{2})[–-](\d{2}):(\d{2}) · (.*)$")
@@ -54,12 +56,30 @@ class Config:
     lock_file: Path = HOME / ".local/state/ambient-daily.lock"
     notify: bool = True
     glossary_file: Path | None = None
+    categories_file: Path | None = None
 
     @property
     def glossary_path(self) -> Path:
         # Lives next to the prompt by default: both are the user's wording
         # decisions and are deployed together.
         return self.glossary_file or self.prompt_file.parent / "glossary.md"
+
+    @property
+    def categories_path(self) -> Path:
+        # Next to the prompt for the same reason: the user tunes the
+        # categories as they use them, so they are data, not code.
+        return self.categories_file or self.prompt_file.parent / "categories.md"
+
+    @property
+    def assets_dir(self) -> Path:
+        return self.vault / "_assets" / "ambient-daily"
+
+    def period_path(self, period: Period) -> Path:
+        # Weeks and months live with their days so one month folder holds the
+        # whole diary. A week goes to the month of its Thursday, the day that
+        # also decides an ISO week's year, so a split week has one fixed home.
+        anchor = period.start + dt.timedelta(days=3) if period.kind == "week" else period.start
+        return self.daily_dir / f"{anchor:%Y-%m}" / f"{period.name}.md"
 
     @property
     def daily_dir(self) -> Path:
@@ -434,6 +454,65 @@ def read_glossary(path: Path) -> Glossary:
         return Glossary()
 
 
+# --- Categories --------------------------------------------------------------------
+
+CATEGORY_ITEM_RE = re.compile(r"^- (\S+) · (#[0-9A-Fa-f]{6}) · (.+?)\s*$")
+# Must match the category group of TIME_USE_LINE_RE: a name the note lines
+# cannot be read back with would vanish from every chart on the next refresh.
+CATEGORY_NAME_RE = re.compile(r"^[^\s\x00-\x7f]{2}$")
+
+
+@dataclass(frozen=True)
+class Category:
+    name: str
+    description: str
+    color: str
+
+
+# Used only when categories.md is missing, so a fresh machine still runs.
+DEFAULT_CATEGORIES = [
+    Category("会議", "Meet・Zoom・Teams などの打ち合わせ", "#e8590c"),
+    Category(
+        "開発",
+        "コーディング、エージェントの見守り（Orca・cmux・Claude Code）、設計、環境の整備（dotfiles・設定）",
+        "#1c7ed6",
+    ),
+    Category("経営", "会社を回す手続き: 経理・請求・税・銀行・契約", "#2f9e44"),
+    Category("連絡", "人とのやり取りそのもの: Gmail・Slack・Chatwork での読み書きと返信", "#f59f00"),
+    Category("執筆", "提案書・議事録・ブログ・Obsidian での文章書き", "#ae3ec9"),
+    Category("調査", "仕事のための調べもの・技術記事・ドキュメント読み", "#0ca678"),
+    Category("制作", "ものづくり: 電子工作・木工・3D・Hacking Papa の試作", "#d6336c"),
+    Category("私用", "買い物・娯楽・私的な手続き", "#8d6e63"),
+]
+
+
+def read_categories_text(text: str) -> list[Category]:
+    categories: list[Category] = []
+    for line in text.splitlines():
+        match = CATEGORY_ITEM_RE.match(line)
+        if not match or match.group(1) in [c.name for c in categories]:
+            continue
+        if not CATEGORY_NAME_RE.match(match.group(1)):
+            log(f"categories: ignored {match.group(1)!r}; a name must be two Japanese characters")
+            continue
+        categories.append(Category(match.group(1), match.group(3), match.group(2).lower()))
+    return categories
+
+
+def read_categories(path: Path) -> list[Category]:
+    try:
+        categories = read_categories_text(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return list(DEFAULT_CATEGORIES)
+    # A file with no readable line would leave the schema with an empty enum
+    # and fail every day; the defaults keep the run alive instead.
+    return categories or list(DEFAULT_CATEGORIES)
+
+
+def categories_text(categories: list[Category]) -> str:
+    return "\n".join(f"- {c.name}: {c.description}" for c in categories)
+
+
 # --- Generation ------------------------------------------------------------------
 
 _TEXT_ITEM = {
@@ -442,7 +521,7 @@ _TEXT_ITEM = {
     "required": ["text", "range"],
     "properties": {"text": {"type": "string"}, "range": {"type": "string"}},
 }
-SCHEMA = {
+_BASE_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
     "required": ["narrative", "time_use", "outcomes", "open", "tags"],
@@ -470,6 +549,14 @@ SCHEMA = {
 }
 
 
+def build_schema(categories: list[Category]) -> dict:
+    schema = json.loads(json.dumps(_BASE_SCHEMA))
+    item = schema["properties"]["time_use"]["items"]
+    item["properties"]["category"] = {"type": "string", "enum": [c.name for c in categories]}
+    item["required"] = ["range", "category", "label", "apps"]
+    return schema
+
+
 class GenerationError(Exception):
     pass
 
@@ -483,6 +570,7 @@ def build_prompt(
     titles: list[str],
     names: dict[str, str] | None = None,
     glossary: str = "",
+    categories: list[Category] | None = None,
 ) -> str:
     tag_lines = "\n".join(f"{tag} ({count})" for tag, count in sorted(tags.items(), key=lambda kv: (-kv[1], kv[0])))
     note_lines = []
@@ -496,24 +584,27 @@ def build_prompt(
         .replace("{{TAGS}}", tag_lines)
         .replace("{{NOTES}}", "\n".join(note_lines))
         .replace("{{GLOSSARY}}", glossary)
+        .replace("{{CATEGORIES}}", categories_text(categories or DEFAULT_CATEGORIES))
     )
 
 
-def input_hash(template: str, blocks: list[Block], kb_text: str, glossary: str = "") -> str:
+def input_hash(template: str, blocks: list[Block], kb_text: str, glossary: str = "", categories: str = "") -> str:
     """Fingerprints what the note is made from.
 
     Vault tags and titles are left out on purpose: they change whenever the
     user adds a note, and including them would regenerate a week of notes.
-    The glossary is in, because changing it is a deliberate wording decision.
+    The glossary and the categories are in, because changing either is a
+    deliberate decision the recent notes should follow.
     """
     digest = hashlib.sha256()
-    for part in (template, json.dumps(SCHEMA, sort_keys=True), timeline_text(blocks), kb_text, glossary):
+    parts = (template, json.dumps(_BASE_SCHEMA, sort_keys=True), timeline_text(blocks), kb_text, glossary, categories)
+    for part in parts:
         digest.update(part.encode("utf-8"))
         digest.update(b"\0")
     return digest.hexdigest()[:16]
 
 
-def generate(cfg: Config, prompt: str) -> dict:
+def generate(cfg: Config, prompt: str, schema: dict | None = None) -> dict:
     # --safe-mode keeps the user's hooks, plugins and CLAUDE.md out: under
     # launchd their PATH-dependent hooks fail, and their output styles would
     # leak into the note. --no-session-persistence keeps the day's activity
@@ -528,7 +619,7 @@ def generate(cfg: Config, prompt: str) -> dict:
         "--output-format",
         "json",
         "--json-schema",
-        json.dumps(SCHEMA),
+        json.dumps(schema or build_schema(DEFAULT_CATEGORIES)),
         "--model",
         cfg.model,
     ]
@@ -566,14 +657,17 @@ TAG_LIKE_RE = re.compile(r"(^|\s)#(?=[^\s#])(?![0-9]+(?![0-9A-Za-z_/-]))")
 BARE_URL_RE = re.compile(r"(?<![<(])(https?://[^\s<>()（）「」。、]+)")
 AUTOLINK_RE = re.compile(r"<(https?://[^\s<>]+|[\w.+-]+@[\w-]+(?:\.[\w-]+)+)>")
 # markdownlint MD034 flags bare e-mail addresses as well as bare URLs.
-BARE_EMAIL_RE = re.compile(r"(?<![\w.+/:<-])([\w.+-]+@[\w-]+(?:\.[\w-]+)+)")
+# ASCII classes only: \w would also match the kana or kanji that
+# usually sits right before or after the address in a Japanese sentence.
+BARE_EMAIL_RE = re.compile(r"(?<![A-Za-z0-9_.+/:<-])([A-Za-z0-9_.+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)")
 LEADING_BLOCK_RE = re.compile(r"^(#+|[-+*]|\d+[.)])(?=\s|$)")
 
 
 @dataclass
 class Note:
     narrative: list[tuple[str, str]]
-    time_use: list[tuple[str, str, list[str]]]
+    # (range, category, label, apps)
+    time_use: list[tuple[str, str, str, list[str]]]
     outcomes: list[tuple[str, str]]
     open: list[tuple[str, str]]
     tags: list[str]
@@ -786,24 +880,66 @@ def _cited_texts(items: list, blocks: list[Block], polish: Polish | None = None)
         # The time range ends the line in place of the closing period, the
         # house style for cited lines; models add the period only sometimes.
         text = clean_text(str(item.get("text", ""))).rstrip("。．. ")
+        # A cited line is one line, and the vault guideline allows one
+        # sentence per line; the prompt asks for that, this enforces it.
+        text = "、".join(sentence.rstrip("。") for sentence in split_sentences(text))
         if cited and text:
             result.append((polish_text(text, polish), cited))
     return result
 
 
-def normalize(raw: dict, blocks: list[Block], vocab: Counter, polish: Polish | None = None) -> Note | None:
-    time_use = []
+def range_minutes(cited: str) -> tuple[int, int]:
+    """Start and end of an HH:MM-HH:MM range in minutes; the end passes 1440 past midnight."""
+    start_text, end_text = cited.split("-")
+    start = int(start_text[:2]) * 60 + int(start_text[3:])
+    end = int(end_text[:2]) * 60 + int(end_text[3:])
+    return start, end + DAY_MINUTES if end < start else end
+
+
+def clip_sessions(items: list[tuple[int, int, str, str, list[str]]]) -> list[tuple[int, int, str, str, list[str]]]:
+    """Removes overlaps so each minute is counted for one category only.
+
+    Models overlap sessions freely; trimming each start to where the
+    previous kept session ended makes the totals add up to real time.
+    """
+    kept: list[tuple[int, int, str, str, list[str]]] = []
+    cursor = -1
+    for start, end, category, label, apps in sorted(items, key=lambda item: (item[0], item[1])):
+        start = max(start, cursor)
+        if end <= start:
+            continue
+        kept.append((start, end, category, label, apps))
+        cursor = end
+    return kept
+
+
+def normalize(
+    raw: dict,
+    blocks: list[Block],
+    vocab: Counter,
+    polish: Polish | None = None,
+    categories: list[Category] | None = None,
+) -> Note | None:
+    known = {c.name for c in categories or DEFAULT_CATEGORIES}
+    sessions = []
     for item in raw.get("time_use") or []:
         if not isinstance(item, dict):
             continue
         cited = snap_range(str(item.get("range", "")), blocks)
+        category = str(item.get("category", "")).strip()
         label = polish_text(clean_text(str(item.get("label", ""))), polish)
         apps = [clean_text(str(app)) for app in item.get("apps") or [] if clean_text(str(app))]
-        if cited and label:
-            time_use.append((cited, label, apps))
+        # A category outside the list would show up as a made-up slice in
+        # every chart, so the session is dropped rather than guessed.
+        if cited and label and category in known:
+            sessions.append((*range_minutes(cited), category, label, apps))
+    time_use = [
+        (f"{fmt_minutes(start)}-{fmt_minutes(end)}", category, label, apps)
+        for start, end, category, label, apps in clip_sessions(sessions)
+    ]
     note = Note(
         narrative=_cited_texts(raw.get("narrative") or [], blocks, polish),
-        time_use=sorted(time_use),
+        time_use=time_use,
         outcomes=_cited_texts(raw.get("outcomes") or [], blocks, polish),
         open=_cited_texts(raw.get("open") or [], blocks, polish),
         tags=normalize_tags(raw.get("tags") or [], vocab, polish.glossary if polish else None),
@@ -813,14 +949,426 @@ def normalize(raw: dict, blocks: list[Block], vocab: Counter, polish: Polish | N
     return note
 
 
+# --- Metrics ---------------------------------------------------------------------
+
+
+@dataclass
+class DayMetrics:
+    # Category -> minutes: every listed category (0 when unused), then any
+    # category the note names that is no longer listed.
+    minutes: dict[str, int]
+    fragmentation: float | None
+
+
+def fragmentation(blocks: list[Block]) -> float | None:
+    """App switches per captured hour.
+
+    Captured time sums the blocks rather than spanning first to last, so a
+    long lunch break does not dilute the rate. A zero-length block still
+    counts one minute: it was a real switch.
+    """
+    captured = sum(max(block.end - block.start, 1) for block in blocks)
+    # Under an hour the rate is noise (0.4 h once read as 30 switches/h).
+    if captured < 60:
+        return None
+    switches = sum(1 for before, after in zip(blocks, blocks[1:]) if before.app != after.app)
+    return switches / (captured / 60)
+
+
+def metrics_from_note(
+    time_use: list[tuple[str, str, str, list[str]]],
+    blocks: list[Block],
+    categories: list[Category] | None = None,
+) -> DayMetrics:
+    minutes = {c.name: 0 for c in categories or DEFAULT_CATEGORIES}
+    # Hand-edited lines are not clipped when written, so overlaps are
+    # removed here too; otherwise an edited hour would count twice.
+    sessions = [(*range_minutes(cited), category, label, apps) for cited, category, label, apps in time_use]
+    for start, end, category, _, _ in clip_sessions(sessions):
+        minutes[category] = minutes.get(category, 0) + end - start
+    return DayMetrics(minutes, fragmentation(blocks))
+
+
+def note_time_use(body: list[str]) -> list[tuple[str, str, str, list[str]]]:
+    """The categorized time-use lines of a managed block, as the user left them."""
+    try:
+        start, end = body.index(START_MARKER), body.index(END_MARKER)
+    except ValueError:
+        return []
+    found, inside = [], False
+    for line in body[start:end]:
+        if line.startswith("#"):
+            inside = line == "### 時間の使い方"
+            continue
+        match = TIME_USE_LINE_RE.match(line) if inside else None
+        if match and match[2]:
+            apps = [app.strip() for app in match[4].strip("（）").split(",") if app.strip()]
+            found.append((match[1], match[2], match[3], apps))
+    return found
+
+
+def read_day_metrics(cfg: Config, date: dt.date) -> DayMetrics | None:
+    """Recomputes a day's numbers from its note, so hand edits count."""
+    path = cfg.current_note(date)
+    if not path.exists():
+        return None
+    _, body = split_frontmatter(path.read_text(encoding="utf-8"))
+    time_use = note_time_use(body)
+    # A note written before categories existed has nothing to count; it is
+    # shown as a missing day rather than as a day of zero minutes.
+    if not time_use:
+        return None
+    return metrics_from_note(time_use, read_timeline(cfg, date), read_categories(cfg.categories_path))
+
+
+# --- Charts ----------------------------------------------------------------------
+
+# Obsidian embeds an SVG as an image, which cannot read the theme's CSS
+# variables; a mid gray stays readable on both the light and dark themes.
+INK = "#8a8a8a"
+UNLISTED_COLOR = "#adb5bd"
+# The month calendar shades by the user's main work, as they asked; 経営 was
+# the other candidate but is zero on most days, so it would read as blank.
+HEATMAP_CATEGORY = "開発"
+WEEKDAYS = "月火水木金土日"
+# Minutes per level; fixed so months stay comparable to each other. Chosen
+# from 2026-10/11, where a day held a median 1.4h and at most 11.4h of it.
+HEATMAP_LEVELS = (60, 180, 360)
+HEATMAP_OPACITY = (0.12, 0.35, 0.55, 0.8, 1.0)
+# The calendar reads like GitHub's contribution graph, by the user's choice;
+# one green under varying opacity works on both themes, where GitHub's fixed
+# light-mode greens would glare on a dark background.
+HEATMAP_COLOR = "#2da44e"
+
+
+def _svg(width: int, height: int, parts: list[str]) -> str:
+    # Hiragino Sans is the one installed face covering Latin and Japanese
+    # alike; without it the two scripts fall back to different fonts.
+    head = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
+        f'viewBox="0 0 {width} {height}" font-family="Hiragino Sans" font-size="12" fill="{INK}">'
+    )
+    return "\n".join([head, *parts, "</svg>"]) + "\n"
+
+
+def _text(x: float, y: float, value: str, anchor: str = "start", size: int = 12, weight: str = "normal") -> str:
+    return (
+        f'<text x="{x:.1f}" y="{y:.1f}" text-anchor="{anchor}" font-size="{size}" '
+        f'font-weight="{weight}">{escape(value)}</text>'
+    )
+
+
+def _hours(minutes: int) -> str:
+    return f"{minutes / 60:.1f}h"
+
+
+def _colors(categories: list[Category]) -> dict[str, str]:
+    return {c.name: c.color for c in categories}
+
+
+def _legend(entries: list[tuple[str, str]], x: float, y: float, step: float = 20) -> list[str]:
+    parts = []
+    for index, (color, label) in enumerate(entries):
+        top = y + index * step
+        parts.append(f'<rect x="{x:.1f}" y="{top - 10:.1f}" width="12" height="12" rx="2" fill="{color}"/>')
+        parts.append(_text(x + 18, top, label))
+    return parts
+
+
+def _point(cx: float, cy: float, radius: float, fraction: float) -> tuple[float, float]:
+    angle = 2 * math.pi * fraction - math.pi / 2
+    return cx + radius * math.cos(angle), cy + radius * math.sin(angle)
+
+
+def donut_svg(m: DayMetrics, categories: list[Category]) -> str:
+    """The day's time split by category, with the total in the middle."""
+    colors = _colors(categories)
+    used = [(name, minutes) for name, minutes in m.minutes.items() if minutes > 0]
+    total = sum(minutes for _, minutes in used)
+    cx, cy, outer, inner = 100, 100, 80, 50
+    parts = []
+    if not used:
+        parts.append(
+            f'<circle class="ring" cx="{cx}" cy="{cy}" r="{(outer + inner) / 2}" fill="none" '
+            f'stroke="{INK}" stroke-opacity="0.25" stroke-width="{outer - inner}"/>'
+        )
+    elif len(used) == 1:
+        # An arc cannot run a full turn, so a single category is a ring.
+        parts.append(
+            f'<circle class="slice" cx="{cx}" cy="{cy}" r="{(outer + inner) / 2}" fill="none" '
+            f'stroke="{colors.get(used[0][0], UNLISTED_COLOR)}" stroke-width="{outer - inner}"/>'
+        )
+    else:
+        start = 0.0
+        for name, minutes in used:
+            end = start + minutes / total
+            large = 1 if end - start > 0.5 else 0
+            outer_x0, outer_y0 = _point(cx, cy, outer, start)
+            outer_x1, outer_y1 = _point(cx, cy, outer, end)
+            inner_x1, inner_y1 = _point(cx, cy, inner, end)
+            inner_x0, inner_y0 = _point(cx, cy, inner, start)
+            path = (
+                f"M{outer_x0:.2f},{outer_y0:.2f} A{outer},{outer} 0 {large} 1 {outer_x1:.2f},{outer_y1:.2f} "
+                f"L{inner_x1:.2f},{inner_y1:.2f} A{inner},{inner} 0 {large} 0 {inner_x0:.2f},{inner_y0:.2f} Z"
+            )
+            fill = colors.get(name, UNLISTED_COLOR)
+            parts.append(f'<path class="slice" d="{path}" fill="{fill}"><title>{escape(name)}</title></path>')
+            start = end
+    parts.append(_text(cx, cy + 7, _hours(total), "middle", 20, "bold"))
+    legend = [(colors.get(name, UNLISTED_COLOR), f"{name} {_hours(minutes)}") for name, minutes in used]
+    parts += _legend(legend, 210, 30)
+    height = max(200, 30 + 20 * len(legend))
+    return _svg(340, height, parts)
+
+
+def _nice_ceiling(value: float, step: float) -> float:
+    return max(step, math.ceil(value / step) * step)
+
+
+def week_svg(days: list[tuple[dt.date, DayMetrics | None]], categories: list[Category]) -> str:
+    """Stacked category hours per day, with fragmentation as a line on a second axis."""
+    colors = _colors(categories)
+    names = [c.name for c in categories]
+    for _, m in days:
+        for name, minutes in m.minutes.items() if m else []:
+            if minutes and name not in names:
+                names.append(name)
+    left, top, plot_w, plot_h = 40, 20, 420, 180
+    column = plot_w / len(days)
+    max_hours = _nice_ceiling(max((sum(m.minutes.values()) / 60 for _, m in days if m), default=0), 2)
+    frags = [m.fragmentation for _, m in days if m and m.fragmentation is not None]
+    # A multiple of 20 keeps the quarter ticks whole numbers.
+    max_frag = _nice_ceiling(max(frags, default=0), 20)
+    parts = []
+    for tick in range(5):
+        y = top + plot_h - plot_h * tick / 4
+        parts.append(
+            f'<line x1="{left}" y1="{y:.1f}" x2="{left + plot_w}" y2="{y:.1f}" stroke="{INK}" stroke-opacity="0.2"/>'
+        )
+        parts.append(_text(left - 6, y + 4, f"{max_hours * tick / 4:g}h", "end", 10))
+        parts.append(_text(left + plot_w + 6, y + 4, f"{max_frag * tick / 4:g}", "start", 10))
+    segments: list[list[tuple[float, float]]] = [[]]
+    for index, (date, m) in enumerate(days):
+        x = left + column * index
+        center = x + column / 2
+        parts.append(_text(center, top + plot_h + 16, WEEKDAYS[date.weekday()], "middle"))
+        parts.append(_text(center, top + plot_h + 30, f"{date.month}/{date.day}", "middle", 10))
+        if m is None:
+            parts.append(_text(center, top + plot_h - 6, "—", "middle"))
+            segments.append([])
+            continue
+        base = top + plot_h
+        for name in names:
+            minutes = m.minutes.get(name, 0)
+            if not minutes:
+                continue
+            height = plot_h * minutes / 60 / max_hours
+            base -= height
+            parts.append(
+                f'<rect x="{x + column * 0.2:.1f}" y="{base:.1f}" width="{column * 0.6:.1f}" '
+                f'height="{height:.1f}" fill="{colors.get(name, UNLISTED_COLOR)}">'
+                f"<title>{escape(name)} {_hours(minutes)}</title></rect>"
+            )
+        if m.fragmentation is None:
+            segments.append([])
+        else:
+            segments[-1].append((center, top + plot_h - plot_h * m.fragmentation / max_frag))
+    for points in (points for points in segments if points):
+        coords = " ".join(f"{x:.1f},{y:.1f}" for x, y in points)
+        parts.append(
+            f'<polyline class="frag" points="{coords}" fill="none" stroke="{INK}" stroke-width="2" stroke-dasharray="5 3"/>'
+        )
+        parts += [f'<circle cx="{x:.1f}" cy="{y:.1f}" r="3" fill="{INK}"/>' for x, y in points]
+    used = [name for name in names if any(m and m.minutes.get(name) for _, m in days)]
+    legend = [(colors.get(name, UNLISTED_COLOR), name) for name in used] + [(INK, "細切れ度（回/時）")]
+    parts += _legend(legend, left + plot_w + 40, top + 10)
+    return _svg(640, max(top + plot_h + 40, top + 10 + 20 * len(legend)), parts)
+
+
+def heat_level(minutes: int | None) -> int:
+    if minutes is None:
+        return -1
+    if minutes == 0:
+        return 0
+    return 1 + sum(1 for edge in HEATMAP_LEVELS if minutes >= edge)
+
+
+def _heat(level: int) -> str:
+    # A day without development is an empty gray cell, as on GitHub.
+    return INK if level == 0 else HEATMAP_COLOR
+
+
+def month_svg(month: dt.date, days: dict[dt.date, DayMetrics | None]) -> str:
+    """A Monday-first calendar shaded by development time; days outside the month are not drawn."""
+    first = month.replace(day=1)
+    following = (first + dt.timedelta(days=32)).replace(day=1)
+    cell, gap, left, top = 36, 4, 10, 30
+    parts = [_text(left + index * (cell + gap) + cell / 2, 18, label, "middle") for index, label in enumerate(WEEKDAYS)]
+    date, rows = first, 0
+    while date < following:
+        row = (first.weekday() + date.day - 1) // 7
+        rows = row + 1
+        x = left + date.weekday() * (cell + gap)
+        y = top + row * (cell + gap)
+        m = days.get(date)
+        minutes = m.minutes.get(HEATMAP_CATEGORY, 0) if m else None
+        level = heat_level(minutes)
+        if level < 0:
+            fill = f'fill="{INK}" fill-opacity="0.12" stroke="{INK}" stroke-opacity="0.3" stroke-dasharray="3 2"'
+            tip = f"{date.isoformat()} 記録なし"
+        else:
+            fill = f'fill="{_heat(level)}" fill-opacity="{HEATMAP_OPACITY[level]}"'
+            tip = f"{date.isoformat()} {HEATMAP_CATEGORY} {_hours(minutes or 0)}"
+        parts.append(
+            f'<rect class="day" x="{x}" y="{y}" width="{cell}" height="{cell}" rx="4" {fill}>'
+            f"<title>{tip}</title></rect>"
+        )
+        number = _text(x + 4, y + 13, str(date.day), size=10)
+        # Gray digits vanish on the two darkest shades.
+        parts.append(number.replace("<text ", '<text fill="#ffffff" ', 1) if level >= 3 else number)
+        date += dt.timedelta(days=1)
+    legend_y = top + rows * (cell + gap) + 16
+    labels = ("0", "<1h", "1–3h", "3–6h", "6h+")
+    for index, label in enumerate(labels):
+        x = left + index * 56
+        parts.append(
+            f'<rect x="{x}" y="{legend_y - 10}" width="12" height="12" rx="2" '
+            f'fill="{_heat(index)}" fill-opacity="{HEATMAP_OPACITY[index]}"/>'
+        )
+        parts.append(_text(x + 16, legend_y, label, size=10))
+    parts.append(_text(left, legend_y + 20, f"{HEATMAP_CATEGORY}の時間（灰色の点線は記録なし）", size=10))
+    return _svg(left * 2 + 7 * cell + 6 * gap, legend_y + 30, parts)
+
+
+def write_asset(cfg: Config, name: str, svg: str, dry_run: bool = False) -> bool:
+    """Writes a chart unless the same bytes are already there.
+
+    Rewriting identical files would wake iCloud sync and make Obsidian
+    reload the image every morning for nothing.
+    """
+    path = cfg.assets_dir / name
+    if path.exists() and path.read_text(encoding="utf-8") == svg:
+        return False
+    if dry_run:
+        log(f"would write {path}")
+        return True
+    atomic_write(path, svg)
+    return True
+
+
 # --- Rendering -------------------------------------------------------------------
 
 START_MARKER = "<!-- ambient-context:start -->"
 END_MARKER = "<!-- ambient-context:end -->"
-META_RE = re.compile(r"^<!-- ambient-daily: in=([0-9a-f]+) tags=(\S*) -->$")
+META_RE = re.compile(r"^<!-- ambient-daily: in=([0-9a-f]+)(?: out=([0-9a-f]+))? tags=(\S*) -->$")
+CHART_LINE_RE = re.compile(r"^!\[\[ac-(?:day|week|month)-[^\]]+\.svg\]\]$")
+FRAG_LINE_RE = re.compile(r"^細切れ度 [0-9.]+ 回/時$")
+TIME_USE_HEADING = "### 時間の使い方"
 
 
-def render_section(note: Note, digest: str) -> list[str]:
+def section_digest(section: list[str]) -> str:
+    """Fingerprints the managed block as the user sees it.
+
+    The meta line and the chart lines are left out: the script rewrites
+    those every morning, and they must not make a note look hand-edited.
+    """
+    kept = [
+        line
+        for line in section
+        if line and not META_RE.match(line) and not CHART_LINE_RE.match(line) and not FRAG_LINE_RE.match(line)
+    ]
+    return hashlib.sha256("\n".join(kept).encode("utf-8")).hexdigest()[:16]
+
+
+def meta_line(digest: str, out: str, tags: list[str]) -> str:
+    out_part = f" out={out}" if out else ""
+    return f"<!-- ambient-daily: in={digest}{out_part} tags={','.join(tags)} -->"
+
+
+def managed_block(body: list[str]) -> list[str]:
+    try:
+        start, end = body.index(START_MARKER), body.index(END_MARKER)
+    except ValueError:
+        return []
+    return body[start : end + 1]
+
+
+def summary_digest(section: list[str]) -> str:
+    """Fingerprints only the summary of a period note.
+
+    Its chart, table and links are redrawn from the daily notes every
+    morning, so only the model-written paragraphs can carry a hand edit.
+    """
+    kept, inside = [], False
+    for line in section:
+        if line.startswith("## "):
+            inside = line == "## 要約"
+        elif inside and line:
+            kept.append(line)
+    return hashlib.sha256("\n".join(kept).encode("utf-8")).hexdigest()[:16]
+
+
+def is_hand_edited(body: list[str], digest: Callable[[list[str]], str] = section_digest) -> bool:
+    """Whether the user changed the managed block since the script wrote it.
+
+    Notes written before the out hash existed count as untouched, so the
+    first run after the upgrade can still regenerate them.
+    """
+    block = managed_block(body)
+    for line in block:
+        match = META_RE.match(line)
+        if match:
+            return bool(match.group(2)) and digest(block) != match.group(2)
+    return False
+
+
+def with_out_hash(section: list[str], digest: Callable[[list[str]], str] = section_digest) -> list[str]:
+    """Re-stamps the meta line so the block counts as the script's own output."""
+    out = digest(section)
+    stamped = []
+    for line in section:
+        match = META_RE.match(line)
+        tags = [tag for tag in match.group(3).split(",") if tag] if match else []
+        stamped.append(meta_line(match.group(1), out, tags) if match else line)
+    return stamped
+
+
+def chart_lines(chart_name: str, metrics: DayMetrics) -> list[str]:
+    lines = [f"![[{chart_name}]]", ""]
+    if metrics.fragmentation is not None:
+        lines += [f"細切れ度 {metrics.fragmentation:.1f} 回/時", ""]
+    return lines
+
+
+def with_chart(section: list[str], charts: list[str]) -> list[str]:
+    """Puts the chart lines right above the time-use heading, replacing old ones."""
+    kept: list[str] = []
+    after_chart = False
+    for line in section:
+        if CHART_LINE_RE.match(line) or FRAG_LINE_RE.match(line):
+            after_chart = True
+            continue
+        # The blank line that followed a removed chart line goes with it.
+        if not (after_chart and line == ""):
+            kept.append(line)
+        after_chart = False
+    if TIME_USE_HEADING not in kept:
+        return kept
+    index = kept.index(TIME_USE_HEADING)
+    return kept[:index] + charts + kept[index:]
+
+
+def frontmatter_metrics(metrics: DayMetrics, categories: list[Category]) -> dict[str, object]:
+    """Flat keys so Dataview can read them; listed categories only."""
+    values: dict[str, object] = {f"ac-{c.name}": metrics.minutes.get(c.name, 0) for c in categories}
+    if metrics.fragmentation is not None:
+        values["ac-細切れ度"] = round(metrics.fragmentation, 1)
+    return values
+
+
+def render_section(
+    note: Note, digest: str, metrics: DayMetrics | None = None, chart_name: str | None = None
+) -> list[str]:
     """Renders the managed block.
 
     Headings are Japanese or already Title Case so Obsidian Linter's
@@ -829,22 +1377,25 @@ def render_section(note: Note, digest: str) -> list[str]:
     """
     lines = [
         START_MARKER,
-        f"<!-- ambient-daily: in={digest} tags={','.join(note.tags)} -->",
+        meta_line(digest, "", note.tags),
         "",
         "## Ambient Context",
         "",
     ]
     lines += [f"{text} {cited}" for text, cited in note.narrative]
-    lines += ["", "### 時間の使い方", ""]
-    for cited, label, apps in note.time_use:
+    lines += [""]
+    if metrics is not None and chart_name:
+        lines += chart_lines(chart_name, metrics)
+    lines += [TIME_USE_HEADING, ""]
+    for cited, category, label, apps in note.time_use:
         suffix = f"（{', '.join(apps)}）" if apps else ""
-        lines.append(f"- {cited} {label}{suffix}")
+        lines.append(f"- {cited} {category}: {label}{suffix}")
     if note.outcomes:
         lines += ["", "### 成果", ""] + [f"- {text} {cited}" for text, cited in note.outcomes]
     if note.open:
         lines += ["", "### 未完了", ""] + [f"- [ ] {text} {cited}" for text, cited in note.open]
     lines += ["", END_MARKER]
-    return lines
+    return with_out_hash(lines)
 
 
 # --- Writing ---------------------------------------------------------------------
@@ -858,7 +1409,7 @@ def old_meta(body: list[str]) -> tuple[str, list[str]]:
     for line in body:
         match = META_RE.match(line)
         if match:
-            return match.group(1), [tag for tag in match.group(2).split(",") if tag]
+            return match.group(1), [tag for tag in match.group(3).split(",") if tag]
     return "", []
 
 
@@ -876,41 +1427,67 @@ def _splice(body: list[str], section: list[str]) -> list[str]:
     return kept + ([""] if kept else []) + section
 
 
-def _merge_frontmatter(frontmatter: list[str], add: list[str], remove: list[str], now: str, touch: bool) -> list[str]:
+def _merge_frontmatter(
+    frontmatter: list[str],
+    add: list[str],
+    remove: list[str],
+    now: str,
+    touch: bool,
+    metrics: dict[str, object] | None = None,
+) -> list[str]:
     tags = [tag for tag in frontmatter_tags(frontmatter) if tag not in remove]
     for tag in add:
         if tag not in tags:
             tags.append(tag)
     tag_lines = ["tags:"] + [f"  - {tag}" for tag in tags]
+    metric_lines = [f"{key}: {value}" for key, value in (metrics or {}).items()]
     merged: list[str] = []
     index = 0
     while index < len(frontmatter):
         line = frontmatter[index]
         index += 1
+        # Output-only numbers: all ac- keys are replaced where the first one
+        # was, so a category dropped from the list loses its stale key.
+        if metrics is not None and line.startswith("ac-"):
+            merged += metric_lines
+            metric_lines = []
+            continue
         if line.startswith("tags:"):
             merged += tag_lines
             while index < len(frontmatter) and LIST_ITEM_RE.match(frontmatter[index]):
                 index += 1
             continue
-        if touch and line.startswith("modified:"):
-            merged.append(f"modified: {now}")
-            continue
         merged.append(line)
     if not any(line.startswith("tags:") for line in merged):
         merged += tag_lines
+    # The vault's writing guideline orders the keys created, tags, modified.
+    # A note this run rewrites gets that order; an untouched one keeps its own.
+    if touch or not any(line.startswith("modified:") for line in merged):
+        merged = [line for line in merged if not line.startswith("modified:")]
+        after_tags = merged.index("tags:") + len(tag_lines)
+        merged.insert(after_tags, f"modified: {now}")
+    merged += metric_lines
     # Obsidian Linter's yaml-timestamp adds these keys itself; writing them in
     # its format up front keeps the Linter from rewriting the note after us.
-    if not any(line.startswith("modified:") for line in merged):
-        merged.insert(0, f"modified: {now}")
     if not any(line.startswith("created:") for line in merged):
         merged.insert(0, f"created: {now}")
     return merged
 
 
-def compose(existing: str | None, date: dt.date, section: list[str], tags: list[str], now: str, touch: bool) -> str:
+def compose(
+    existing: str | None,
+    title: dt.date | str,
+    section: list[str],
+    tags: list[str],
+    now: str,
+    touch: bool,
+    metrics: dict[str, object] | None = None,
+    fixed_tags: tuple[str, ...] = FIXED_TAGS,
+) -> str:
+    """Splices the managed block into a note; title is the H1 of a new note (a date prints as ISO)."""
     if existing is None:
         frontmatter: list[str] = []
-        body = [f"# {date.isoformat()}", ""] + section
+        body = [f"# {title}", ""] + section
         previous: list[str] = []
     else:
         parsed, body = split_frontmatter(existing)
@@ -922,8 +1499,8 @@ def compose(existing: str | None, date: dt.date, section: list[str], tags: list[
         frontmatter = parsed or []
         _, previous = old_meta(body)
         body = _splice(body, section)
-    remove = [tag for tag in previous if tag not in tags and tag not in FIXED_TAGS]
-    frontmatter = _merge_frontmatter(frontmatter, list(FIXED_TAGS) + tags, remove, now, touch)
+    remove = [tag for tag in previous if tag not in tags and tag not in fixed_tags]
+    frontmatter = _merge_frontmatter(frontmatter, list(fixed_tags) + tags, remove, now, touch, metrics)
     while body and body[0] == "":
         body = body[1:]
     while body and body[-1] == "":
@@ -931,26 +1508,38 @@ def compose(existing: str | None, date: dt.date, section: list[str], tags: list[
     return "\n".join(["---", *frontmatter, "---", "", *body]) + "\n"
 
 
-def write_note(cfg: Config, date: dt.date, section: list[str], tags: list[str], dry_run: bool = False) -> bool:
+def atomic_write(path: Path, content: str, mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp = tempfile.mkstemp(dir=path.parent, prefix=".ambient-daily.")
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(content)
+    os.chmod(temp, mode)
+    # Rename within the folder so Obsidian and iCloud never see a half-written file.
+    os.replace(temp, path)
+
+
+def write_note(
+    cfg: Config,
+    date: dt.date,
+    section: list[str],
+    tags: list[str],
+    dry_run: bool = False,
+    metrics: dict[str, object] | None = None,
+) -> bool:
     path = cfg.note_path(date)
     source = cfg.current_note(date)
     existing = source.read_text(encoding="utf-8") if source.exists() else None
     now = dt.datetime.now().astimezone().isoformat(sep=" ", timespec="seconds")
     # Compare without bumping `modified` first, so an unchanged note is not
     # touched at all (no iCloud upload, no Obsidian reload).
-    if source == path and existing is not None and compose(existing, date, section, tags, now, touch=False) == existing:
+    unchanged = compose(existing, date, section, tags, now, False, metrics) if existing is not None else None
+    if source == path and existing is not None and unchanged == existing:
         return False
-    content = compose(existing, date, section, tags, now, touch=True)
+    content = compose(existing, date, section, tags, now, True, metrics)
     if dry_run:
         sys.stdout.write(content)
         return True
-    path.parent.mkdir(exist_ok=True)
-    fd, temp = tempfile.mkstemp(dir=path.parent, prefix=".ambient-daily.")
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write(content)
-    os.chmod(temp, 0o644 if existing is None else source.stat().st_mode & 0o777)
-    # Rename within the folder so Obsidian and iCloud never see a half-written note.
-    os.replace(temp, path)
+    atomic_write(path, content, 0o644 if existing is None else source.stat().st_mode & 0o777)
     if source != path:
         # A flat note left by the old layout (or an Obsidian device still on the
         # old format) moves into its month folder instead of becoming a twin.
@@ -993,15 +1582,23 @@ def process_day(cfg: Config, date: dt.date, force: bool = False, dry_run: bool =
     kb_text = read_kb(cfg.ac_root / "KB" / date.isoformat())
     template = cfg.prompt_file.read_text(encoding="utf-8")
     glossary = read_glossary(cfg.glossary_path)
-    digest = input_hash(template, blocks, kb_text, glossary.text)
+    categories = read_categories(cfg.categories_path)
+    digest = input_hash(template, blocks, kb_text, glossary.text, categories_text(categories))
     path = cfg.current_note(date)
-    if not force and path == cfg.note_path(date) and path.exists():
+    if not force and path.exists():
         _, body = split_frontmatter(path.read_text(encoding="utf-8"))
-        if old_meta(body)[0] == digest:
+        if path == cfg.note_path(date) and old_meta(body)[0] == digest:
+            return "skipped"
+        # What the user corrected by hand is the truth; only the numbers
+        # and the chart follow it, from the lines they left.
+        if is_hand_edited(body):
+            log(f"{date}: edited by hand; left alone (use --force to regenerate)")
+            refresh_day(cfg, date, dry_run)
             return "skipped"
     vocab, titles, names = vault_vocabulary(cfg.vault)
     try:
-        raw = generate(cfg, build_prompt(template, date, blocks, kb_text, vocab, titles, names, glossary.text))
+        prompt = build_prompt(template, date, blocks, kb_text, vocab, titles, names, glossary.text, categories)
+        raw = generate(cfg, prompt, build_schema(categories))
     except GenerationError as err:
         log(f"{date}: {err}")
         return "failed"
@@ -1009,12 +1606,19 @@ def process_day(cfg: Config, date: dt.date, force: bool = False, dry_run: bool =
     # URL, and the GitHub links need every URL and window title of the day.
     apps = cfg.ac_root / "Days" / date.isoformat() / "apps.md"
     source = apps.read_text(encoding="utf-8") + "\n" + kb_text
-    note = normalize(raw, blocks, vocab, make_polish(names, glossary, source))
+    note = normalize(raw, blocks, vocab, make_polish(names, glossary, source), categories)
     if note is None:
         log(f"{date}: generated content had no usable narrative or time use")
         return "failed"
+    metrics = metrics_from_note(note.time_use, blocks, categories)
+    chart = day_chart_name(date)
+    section = render_section(note, digest, metrics, chart)
     try:
-        changed = write_note(cfg, date, render_section(note, digest), note.tags, dry_run)
+        # Checked before the chart is written, so a note we cannot splice
+        # into leaves no orphan image behind.
+        compose(path.read_text(encoding="utf-8") if path.exists() else None, date, section, note.tags, "", False)
+        write_asset(cfg, chart, donut_svg(metrics, categories), dry_run)
+        changed = write_note(cfg, date, section, note.tags, dry_run, frontmatter_metrics(metrics, categories))
     except MarkerError as err:
         log(f"{date}: {path}: {err}; left untouched")
         return "failed"
@@ -1023,8 +1627,43 @@ def process_day(cfg: Config, date: dt.date, force: bool = False, dry_run: bool =
     return "generated" if changed else "skipped"
 
 
+def day_chart_name(date: dt.date) -> str:
+    return f"ac-day-{date.isoformat()}.svg"
+
+
+def refresh_day(cfg: Config, date: dt.date, dry_run: bool = False) -> str:
+    """Redraws a note's chart, chart lines and frontmatter numbers from its own lines.
+
+    No model call: this is what makes a hand edit show up in every chart,
+    and it is cheap enough to run over every note each morning.
+    """
+    path = cfg.current_note(date)
+    if not path.exists():
+        return "skipped"
+    _, body = split_frontmatter(path.read_text(encoding="utf-8"))
+    metrics = read_day_metrics(cfg, date)
+    block = managed_block(body)
+    if metrics is None or not block:
+        return "skipped"
+    categories = read_categories(cfg.categories_path)
+    chart = day_chart_name(date)
+    # The out hash is left as it was, so a hand-edited note stays marked.
+    section = with_chart(block, chart_lines(chart, metrics))
+    try:
+        drawn = write_asset(cfg, chart, donut_svg(metrics, categories), dry_run)
+        changed = write_note(cfg, date, section, old_meta(body)[1], dry_run, frontmatter_metrics(metrics, categories))
+    except MarkerError as err:
+        log(f"{date}: {path}: {err}; left untouched")
+        return "failed"
+    if changed:
+        log(f"{date}: {'would refresh' if dry_run else 'refreshed'} {cfg.note_path(date)}")
+    return "generated" if changed or drawn else "skipped"
+
+
 CITED_LINE_RE = re.compile(r"^(- \[ \] |- )?(.*) (\d{2}:\d{2}-\d{2}:\d{2})$")
-TIME_USE_LINE_RE = re.compile(r"^- (\d{2}:\d{2}-\d{2}:\d{2}) (.*?)((?:（[^（）]*）)?)$")
+# The category is two non-ASCII characters, so a legacy label that happens to
+# start with "AI: " or "PR: " is not mistaken for one.
+TIME_USE_LINE_RE = re.compile(r"^- (\d{2}:\d{2}-\d{2}:\d{2}) (?:([^\s\x00-\x7f]{2}): )?(.*?)((?:（[^（）]*）)?)$")
 
 
 def _relink_line(line: str, in_time_use: bool, polish: Polish) -> str:
@@ -1032,7 +1671,10 @@ def _relink_line(line: str, in_time_use: bool, polish: Polish) -> str:
         match = TIME_USE_LINE_RE.match(line)
         # The trailing (apps) list names applications, not topics; a note
         # called "cmux" must not turn the app name into a link.
-        return f"- {match[1]} {polish_text(match[2], polish)}{match[3]}" if match else line
+        if not match:
+            return line
+        category = f"{match[2]}: " if match[2] else ""
+        return f"- {match[1]} {category}{polish_text(match[3], polish)}{match[4]}"
     match = CITED_LINE_RE.match(line)
     return f"{match[1] or ''}{polish_text(match[2], polish)} {match[3]}" if match else line
 
@@ -1084,6 +1726,10 @@ def relink_day(cfg: Config, date: dt.date, names: dict[str, str], glossary: Glos
     section = relink_section(body, make_polish(names, glossary, "\n".join(parts)))
     if section is None:
         return "skipped"
+    # Links added by the script are not a hand edit; a block the user had
+    # already changed keeps its old hash so it stays protected.
+    if not is_hand_edited(body):
+        section = with_out_hash(section)
     try:
         changed = write_note(cfg, date, section, old_meta(body)[1], dry_run)
     except MarkerError as err:
@@ -1092,6 +1738,350 @@ def relink_day(cfg: Config, date: dt.date, names: dict[str, str], glossary: Glos
     if changed:
         log(f"{date}: {'would relink' if dry_run else 'relinked'} {cfg.note_path(date)}")
     return "generated" if changed else "skipped"
+
+
+def _refresh_day_safely(cfg: Config, date: dt.date, dry_run: bool) -> str:
+    try:
+        return refresh_day(cfg, date, dry_run)
+    except Exception as err:
+        log(f"{date}: unexpected {type(err).__name__}: {err}")
+        return "failed"
+
+
+# --- Periods ---------------------------------------------------------------------
+
+SUMMARY_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["paragraphs"],
+    "properties": {"paragraphs": {"type": "array", "minItems": 1, "maxItems": 4, "items": {"type": "string"}}},
+}
+PERIOD_TAGS = {"week": ("weekly", "ambient-context"), "month": ("monthly", "ambient-context")}
+WEEK_NAME_RE = re.compile(r"^(\d{4})-W(\d{2})$")
+MONTH_NAME_RE = re.compile(r"^(\d{4})-(\d{2})$")
+SUMMARY_HEADING = "## 要約"
+PERIOD_CHART_HEADING = "## 時間の使い方"
+
+
+@dataclass(frozen=True)
+class Period:
+    kind: str  # "week" (ISO, Monday to Sunday) or "month"
+    start: dt.date
+    end: dt.date
+    name: str
+
+    def days(self) -> list[dt.date]:
+        return [self.start + dt.timedelta(days=offset) for offset in range((self.end - self.start).days + 1)]
+
+
+def period_of(kind: str, date: dt.date) -> Period:
+    if kind == "week":
+        year, week, weekday = date.isocalendar()
+        start = date - dt.timedelta(days=weekday - 1)
+        return Period("week", start, start + dt.timedelta(days=6), f"{year}-W{week:02d}")
+    start = date.replace(day=1)
+    following = (start + dt.timedelta(days=32)).replace(day=1)
+    return Period("month", start, following - dt.timedelta(days=1), f"{start:%Y-%m}")
+
+
+def parse_period(kind: str, name: str) -> Period:
+    if kind == "week":
+        match = WEEK_NAME_RE.match(name)
+        if not match:
+            raise ValueError(f"not an ISO week: {name}")
+        return period_of("week", dt.date.fromisocalendar(int(match[1]), int(match[2]), 1))
+    match = MONTH_NAME_RE.match(name)
+    if not match:
+        raise ValueError(f"not a month: {name}")
+    return period_of("month", dt.date(int(match[1]), int(match[2]), 1))
+
+
+def due_periods(cfg: Config, today: dt.date) -> list[Period]:
+    """Finished weeks and months that overlap the days the morning run regenerates.
+
+    Only those can have new input; looking further back would wake the model
+    for periods nothing changed in. Weeks come first because a month reads
+    its weeks' summaries. A month counts from the end of its last week.
+    """
+    earliest = today - dt.timedelta(days=cfg.window_days)
+    found: list[Period] = []
+    for kind in ("week", "month"):
+        # Start six days early: a month whose last week ends in the window may
+        # itself end before the window starts.
+        date = earliest - dt.timedelta(days=6)
+        while date < today:
+            period = period_of(kind, date)
+            # A month reads its weeks' summaries, so it waits for the week that
+            # holds its last day; otherwise its first summary would miss the
+            # month's last days and be rewritten a few mornings later.
+            ready = period.end if kind == "week" else period_of("week", period.end).end
+            if earliest <= ready < today and period not in found:
+                found.append(period)
+            date += dt.timedelta(days=1)
+    return found
+
+
+def period_notes(cfg: Config) -> list[Period]:
+    found = []
+    paths = sorted(cfg.daily_dir.glob("*/*.md"))
+    for kind in ("week", "month"):
+        for path in paths:
+            # Day notes share the folders; their names match neither pattern.
+            try:
+                found.append(parse_period(kind, path.stem))
+            except ValueError:
+                continue
+    return found
+
+
+def _section_lines(block: list[str], heading: str) -> list[str]:
+    lines, inside = [], False
+    for line in block:
+        if line.startswith("#"):
+            inside = line == heading
+        elif inside and line:
+            lines.append(line)
+    return lines
+
+
+def _plain(line: str) -> str:
+    """A note line without its list marker and time range, as model input."""
+    match = CITED_LINE_RE.match(line)
+    return match[2] if match else line.lstrip("- ")
+
+
+def day_source(cfg: Config, date: dt.date) -> list[str]:
+    path = cfg.current_note(date)
+    if not path.exists():
+        return []
+    _, body = split_frontmatter(path.read_text(encoding="utf-8"))
+    block = managed_block(body)
+    narrative = [
+        _plain(line)
+        for line in _section_lines(block, "## Ambient Context")
+        if not line.startswith("<!--") and not CHART_LINE_RE.match(line) and not FRAG_LINE_RE.match(line)
+    ]
+    outcomes = [_plain(line) for line in _section_lines(block, "### 成果")]
+    return narrative + ([f"成果: {line}" for line in outcomes] if narrative or outcomes else [])
+
+
+def period_summary(cfg: Config, period: Period) -> list[str]:
+    path = cfg.period_path(period)
+    if not path.exists():
+        return []
+    _, body = split_frontmatter(path.read_text(encoding="utf-8"))
+    return _section_lines(managed_block(body), SUMMARY_HEADING)
+
+
+def weeks_of(month: Period) -> list[Period]:
+    weeks: list[Period] = []
+    for date in month.days():
+        week = period_of("week", date)
+        if week not in weeks:
+            weeks.append(week)
+    return weeks
+
+
+def period_source(cfg: Config, period: Period) -> str:
+    """What the summary is written from: day texts for a week, week summaries for a month.
+
+    The numbers are left out on purpose; correcting a category by hand
+    redraws the charts but must not cost a new summary.
+    """
+    parts = []
+    if period.kind == "week":
+        for date in period.days():
+            lines = day_source(cfg, date)
+            if lines:
+                parts.append(f"### {date.isoformat()}（{WEEKDAYS[date.weekday()]}）\n" + "\n".join(lines))
+    else:
+        for week in weeks_of(period):
+            lines = period_summary(cfg, week)
+            if lines:
+                parts.append(f"### {week.name}\n" + "\n".join(lines))
+    return "\n\n".join(parts)
+
+
+def _metrics_text(days: list[tuple[dt.date, DayMetrics | None]]) -> str:
+    lines = []
+    for date, m in days:
+        if m is None:
+            continue
+        used = ", ".join(f"{name} {_hours(minutes)}" for name, minutes in m.minutes.items() if minutes)
+        frag = f", 細切れ度 {m.fragmentation:.1f}" if m.fragmentation is not None else ""
+        lines.append(f"{date.isoformat()}（{WEEKDAYS[date.weekday()]}）: {used or 'なし'}{frag}")
+    return "\n".join(lines)
+
+
+def _week_table(days: list[tuple[dt.date, DayMetrics | None]], categories: list[Category]) -> list[str]:
+    names = [c.name for c in categories]
+    for _, m in days:
+        for name, minutes in m.minutes.items() if m else []:
+            if minutes and name not in names:
+                names.append(name)
+    lines = [
+        "| " + " | ".join(["日付", *names, "細切れ度"]) + " |",
+        "| " + " | ".join(["---"] + ["---:"] * (len(names) + 1)) + " |",
+    ]
+    for date, m in days:
+        label = f"{date.month}/{date.day}（{WEEKDAYS[date.weekday()]}）"
+        if m is None:
+            cells = ["—"] * (len(names) + 1)
+        else:
+            frag = f"{m.fragmentation:.1f}" if m.fragmentation is not None else "—"
+            cells = [_hours(m.minutes.get(name, 0)) for name in names] + [frag]
+        lines.append("| " + " | ".join([label, *cells]) + " |")
+    return lines
+
+
+def period_tail(cfg: Config, period: Period, categories: list[Category]) -> tuple[list[str], str, str]:
+    """The chart, table and links of a period note, computed from the daily notes."""
+    days = [(date, read_day_metrics(cfg, date)) for date in period.days()]
+    asset = f"ac-{period.kind}-{period.name}.svg"
+    lines = [PERIOD_CHART_HEADING, "", f"![[{asset}]]", ""]
+    if period.kind == "week":
+        svg = week_svg(days, categories)
+        lines += _week_table(days, categories)
+        lines += ["", "## Daily Notes", ""] + [f"- [[{date.isoformat()}]]" for date in period.days()]
+    else:
+        svg = month_svg(period.start, dict(days))
+        lines += ["## Weekly Notes", ""] + [f"- [[{week.name}]]" for week in weeks_of(period)]
+    return lines, svg, asset
+
+
+OPENING_BRACKETS = "（(「『【［["
+CLOSING_BRACKETS = "）)」』】］]"
+
+
+def split_sentences(paragraph: str) -> list[str]:
+    """One sentence per line, as the vault's writing guideline asks.
+
+    A 。 inside brackets belongs to a quote or an aside, so it never ends
+    the sentence; breaking there would strand half of the bracket.
+    """
+    sentences, current, depth = [], "", 0
+    for char in paragraph:
+        current += char
+        if char in OPENING_BRACKETS:
+            depth += 1
+        elif char in CLOSING_BRACKETS:
+            depth = max(depth - 1, 0)
+        elif char == "。" and depth == 0:
+            sentences.append(current.strip())
+            current = ""
+    if current.strip():
+        sentences.append(current.strip())
+    return sentences
+
+
+def render_period_section(digest: str, paragraphs: list[str], tail: list[str]) -> list[str]:
+    lines = [START_MARKER, meta_line(digest, "", []), "", SUMMARY_HEADING, ""]
+    for index, paragraph in enumerate(paragraphs):
+        lines += ([""] if index else []) + split_sentences(paragraph)
+    lines += ["", *tail, "", END_MARKER]
+    return with_out_hash(lines, summary_digest)
+
+
+def write_period_note(cfg: Config, period: Period, section: list[str], dry_run: bool = False) -> bool:
+    path = cfg.period_path(period)
+    existing = path.read_text(encoding="utf-8") if path.exists() else None
+    now = dt.datetime.now().astimezone().isoformat(sep=" ", timespec="seconds")
+    tags = PERIOD_TAGS[period.kind]
+    if existing is not None and compose(existing, period.name, section, [], now, False, fixed_tags=tags) == existing:
+        return False
+    content = compose(existing, period.name, section, [], now, True, fixed_tags=tags)
+    if dry_run:
+        sys.stdout.write(content)
+        return True
+    atomic_write(path, content, 0o644 if existing is None else path.stat().st_mode & 0o777)
+    return True
+
+
+def refresh_period(cfg: Config, period: Period, dry_run: bool = False) -> str:
+    """Redraws a period note's chart, table and links without touching its summary."""
+    path = cfg.period_path(period)
+    if not path.exists():
+        return "skipped"
+    _, body = split_frontmatter(path.read_text(encoding="utf-8"))
+    block = managed_block(body)
+    if PERIOD_CHART_HEADING not in block:
+        return "skipped"
+    tail, svg, asset = period_tail(cfg, period, read_categories(cfg.categories_path))
+    section = block[: block.index(PERIOD_CHART_HEADING)] + tail + ["", END_MARKER]
+    try:
+        drawn = write_asset(cfg, asset, svg, dry_run)
+        changed = write_period_note(cfg, period, section, dry_run)
+    except MarkerError as err:
+        log(f"{period.name}: {path}: {err}; left untouched")
+        return "failed"
+    if changed:
+        log(f"{period.name}: {'would refresh' if dry_run else 'refreshed'} {path}")
+    return "generated" if changed or drawn else "skipped"
+
+
+def process_period(cfg: Config, period: Period, force: bool = False, dry_run: bool = False) -> str:
+    source = period_source(cfg, period)
+    # A period with nothing written about it has nothing to summarize.
+    if not source:
+        return "skipped"
+    template = (cfg.prompt_file.parent / f"{period.kind}-prompt.md").read_text(encoding="utf-8")
+    glossary = read_glossary(cfg.glossary_path)
+    digest = hashlib.sha256()
+    for part in (template, json.dumps(SUMMARY_SCHEMA, sort_keys=True), source, glossary.text):
+        digest.update(part.encode("utf-8"))
+        digest.update(b"\0")
+    in_hash = digest.hexdigest()[:16]
+    path = cfg.period_path(period)
+    if not force and path.exists():
+        _, body = split_frontmatter(path.read_text(encoding="utf-8"))
+        if old_meta(body)[0] == in_hash:
+            refresh_period(cfg, period, dry_run)
+            return "skipped"
+        if is_hand_edited(body, summary_digest):
+            log(f"{period.name}: edited by hand; left alone (use --force to regenerate)")
+            refresh_period(cfg, period, dry_run)
+            return "skipped"
+    categories = read_categories(cfg.categories_path)
+    days = [(date, read_day_metrics(cfg, date)) for date in period.days()]
+    prompt = (
+        template.replace("{{PERIOD}}", f"{period.name}（{period.start.isoformat()}〜{period.end.isoformat()}）")
+        .replace("{{SOURCE}}", source)
+        .replace("{{METRICS}}", _metrics_text(days))
+        .replace("{{GLOSSARY}}", glossary.text)
+    )
+    try:
+        raw = generate(cfg, prompt, SUMMARY_SCHEMA)
+    except GenerationError as err:
+        log(f"{period.name}: {err}")
+        return "failed"
+    _, _, names = vault_vocabulary(cfg.vault)
+    polish = make_polish(names, glossary, source)
+    paragraphs = [polish_text(clean_text(str(text)), polish) for text in raw.get("paragraphs") or []]
+    paragraphs = [text for text in paragraphs if text]
+    if not paragraphs:
+        log(f"{period.name}: generated summary was empty")
+        return "failed"
+    tail, svg, asset = period_tail(cfg, period, categories)
+    section = render_period_section(in_hash, paragraphs, tail)
+    try:
+        write_asset(cfg, asset, svg, dry_run)
+        changed = write_period_note(cfg, period, section, dry_run)
+    except MarkerError as err:
+        log(f"{period.name}: {path}: {err}; left untouched")
+        return "failed"
+    if changed:
+        log(f"{period.name}: {'would write' if dry_run else 'wrote'} {path}")
+    return "generated" if changed else "skipped"
+
+
+def _safely(label: str, action: Callable[[], str]) -> str:
+    # One surprise (an unreadable note, a missing prompt) must not stop the
+    # rest of the run or skip the summary line and notification.
+    try:
+        return action()
+    except Exception as err:
+        log(f"{label}: unexpected {type(err).__name__}: {err}")
+        return "failed"
 
 
 def _process_day_safely(cfg: Config, date: dt.date, force: bool, dry_run: bool) -> str:
@@ -1127,6 +2117,12 @@ def main(argv: list[str] | None = None, cfg: Config | None = None, today: dt.dat
     parser.add_argument("--force", action="store_true", help="regenerate even if the inputs are unchanged")
     parser.add_argument("--dry-run", action="store_true", help="print the note instead of writing it")
     parser.add_argument(
+        "--week", type=lambda value: parse_period("week", value), help="process only this ISO week (2026-W48)"
+    )
+    parser.add_argument(
+        "--month", type=lambda value: parse_period("month", value), help="process only this month (2026-11)"
+    )
+    parser.add_argument(
         "--relink",
         action="store_true",
         help="re-apply vault links and the glossary to every existing note (or --date) without calling Claude",
@@ -1150,6 +2146,16 @@ def main(argv: list[str] | None = None, cfg: Config | None = None, today: dt.dat
             log(f"ERROR cannot read the capture or the vault: {err}")
             notify_failure(cfg, "Cannot read Ambient Context or the vault. See ~/Library/Logs/ambient-daily.log")
             return 1
+        if args.week or args.month:
+            chosen = [period for period in (args.week, args.month) if period]
+            results = Counter(
+                _safely(p.name, lambda p=p: process_period(cfg, p, args.force, args.dry_run)) for p in chosen
+            )
+            log(f"checked {len(chosen)} periods, generated {results['generated']}, failed {results['failed']}")
+            if results["failed"]:
+                notify_failure(cfg, f"{results['failed']} period(s) failed. See ~/Library/Logs/ambient-daily.log")
+                return 1
+            return 0
         if args.relink:
             dates = [args.date] if args.date else daily_dates(cfg)
             _, _, names = vault_vocabulary(cfg.vault)
@@ -1158,9 +2164,24 @@ def main(argv: list[str] | None = None, cfg: Config | None = None, today: dt.dat
         else:
             dates = [args.date] if args.date else target_dates(cfg, today)
             counts = Counter(_process_day_safely(cfg, date, args.force, args.dry_run) for date in dates)
+        # Charts and numbers follow hand edits on every note, not only the
+        # week the model looks at; with no model call this stays cheap.
+        refreshed = Counter(
+            _refresh_day_safely(cfg, date, args.dry_run) for date in ([args.date] if args.date else daily_dates(cfg))
+        )
+        counts["failed"] += refreshed["failed"]
+        periods: Counter = Counter()
+        if not args.relink and not args.date:
+            for period in due_periods(cfg, today):
+                periods[_safely(period.name, lambda p=period: process_period(cfg, p, args.force, args.dry_run))] += 1
+        # Period charts follow hand edits too, however old the period is.
+        for period in period_notes(cfg):
+            refreshed[_safely(period.name, lambda p=period: refresh_period(cfg, p, args.dry_run))] += 1
+        counts["failed"] += periods["failed"] + refreshed["failed"]
         log(
             f"checked {len(dates)} days, generated {counts['generated']}, "
-            f"skipped {counts['skipped']}, failed {counts['failed']}"
+            f"skipped {counts['skipped']}, failed {counts['failed']}, refreshed {refreshed['generated']}, "
+            f"periods generated {periods['generated']}"
         )
         if counts["failed"]:
             notify_failure(cfg, f"{counts['failed']} day(s) failed. See ~/Library/Logs/ambient-daily.log")
