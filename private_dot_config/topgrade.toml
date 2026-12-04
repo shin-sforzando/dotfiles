@@ -141,6 +141,11 @@ cleanup = true
 # so Homebrew's privilege-escalation guard on the running binary stays intact.
 "Prune stale tailscale kegs" = 'v=$(basename "$(readlink /opt/homebrew/opt/tailscale 2>/dev/null)" 2>/dev/null); [ -n "$v" ] && [ "$v" != "." ] && sudo find /opt/homebrew/Cellar/tailscale -mindepth 1 -maxdepth 1 -type d ! -name "$v" -exec rm -rf {} +; true'
 
+# Claude Code rewrites ~/.claude/settings.json at runtime, which makes the chezmoi step
+# stop on an overwrite prompt. Order-only drift is reset here; value drift aborts the
+# run so it can be moved into the source first instead of being silently overwritten.
+"Claude settings drift" = '"$HOME/.local/bin/claude-settings-guard"'
+
 # Commands to run after anything
 [post_commands]
 # "Emacs Snapshot" = "rm -rf ~/.emacs.d/elpa.bak && cp -rl ~/.emacs.d/elpa ~/.emacs.d/elpa.bak"
