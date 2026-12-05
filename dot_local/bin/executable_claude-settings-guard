@@ -1,23 +1,28 @@
 #!/bin/bash
 # claude-settings-guard: topgrade pre_command that settles ~/.claude/settings.json drift
-# before the chezmoi step, so that step never stops on "has changed since chezmoi last
-# wrote it?".
+# before the chezmoi step, so that step stops on "has changed since chezmoi last wrote
+# it?" only when the file carries real changes, and says which ones beforehand.
 #
 # Claude Code rewrites settings.json at runtime: it reorders keys, and AgentDeck/Orca
 # hook re-registration reshuffles entries inside hooks arrays. Those rewrites carry no
 # information, so they are reset to the source silently. A value change (e.g. from
-# /plugin install) would be lost by that reset, so it aborts topgrade instead: topgrade
-# treats a failing pre_command as fatal, which is exactly the stop we want.
+# /plugin install or an Orca hook update) is only reported, by the settings paths it
+# touches, and the run goes on: chezmoi's own overwrite prompt is where it gets kept
+# (skip) or dropped (overwrite), so failing here would only block every other step.
 
 set -euo pipefail
 
 target="$HOME/.claude/settings.json"
-[ -f "$target" ] || exit 0
+if [ ! -f "$target" ]; then
+  echo "claude-settings-guard: $target does not exist; nothing to check"
+  exit 0
+fi
 
 source_json=$(chezmoi cat "$target")
 
 # Byte-identical means chezmoi has nothing to apply and will not prompt.
 if [ "$source_json" = "$(cat "$target")" ]; then
+  echo "claude-settings-guard: no drift in $target"
   exit 0
 fi
 
@@ -28,20 +33,31 @@ fi
 normalize='walk(if type == "object" then to_entries | sort_by(.key) | from_entries
 	elif type == "array" then sort_by(tojson) else . end)'
 
-if value_diff=$(diff -u \
-  --label "source (chezmoi)" <(printf '%s\n' "$source_json" | jq -S "$normalize") \
-  --label "target ($target)" <(jq -S "$normalize" "$target")); then
+src_norm=$(printf '%s\n' "$source_json" | jq -S "$normalize")
+tgt_norm=$(jq -S "$normalize" "$target")
+
+if [ "$src_norm" = "$tgt_norm" ]; then
   echo "claude-settings-guard: order-only drift in $target; resetting it to the source"
   chezmoi apply --force "$target"
   exit 0
 fi
 
-printf '%s\n' "$value_diff"
-cat >&2 <<EOF
+# Full diffs of hook commands run to several screens, so list only where the values
+# differ. Paths are cut at the first array index, since arrays were sorted above and
+# their indices say nothing about which entry changed.
+changed=$(jq -rn \
+  --argjson a "$src_norm" --argjson b "$tgt_norm" '
+  def leaves: [paths(scalars) as $p | {p: $p, v: getpath($p)}];
+  ($a | leaves) as $x | ($b | leaves) as $y
+  | (($x - $y) + ($y - $x))
+  | map(.p | (map(type == "number") | index(true) // length) as $i
+      | .[0:$i] | map(tostring) | join("."))
+  | unique[] | "  - \(.)"')
 
-claude-settings-guard: $target has value changes that are not in the chezmoi source.
-Overwriting would drop them. Add the wanted changes to
-$(chezmoi source-path "$target"),
-or run 'chezmoi apply --force $target' to discard them, then rerun topgrade.
+cat <<EOF
+claude-settings-guard: $target has value changes that are not in the chezmoi source:
+$changed
+The chezmoi step will ask about this file: answer 's' to keep these changes, or
+'o' to drop them. To keep them for good, copy them into
+$(chezmoi source-path "$target").
 EOF
-exit 1

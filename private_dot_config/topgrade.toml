@@ -142,8 +142,8 @@ cleanup = true
 "Prune stale tailscale kegs" = 'v=$(basename "$(readlink /opt/homebrew/opt/tailscale 2>/dev/null)" 2>/dev/null); [ -n "$v" ] && [ "$v" != "." ] && sudo find /opt/homebrew/Cellar/tailscale -mindepth 1 -maxdepth 1 -type d ! -name "$v" -exec rm -rf {} +; true'
 
 # Claude Code rewrites ~/.claude/settings.json at runtime, which makes the chezmoi step
-# stop on an overwrite prompt. Order-only drift is reset here; value drift aborts the
-# run so it can be moved into the source first instead of being silently overwritten.
+# stop on an overwrite prompt. Order-only drift is reset here; value drift is only
+# listed by settings path, and the chezmoi prompt that follows decides keep or drop.
 "Claude settings drift" = '"$HOME/.local/bin/claude-settings-guard"'
 
 # Commands to run after anything
