@@ -318,6 +318,20 @@ if (( $+commands[tenv] )); then
   tenv completion zsh >| $PERSONAL_COMP_DIR/_tenv
 fi
 
+## Cloudflare CLI
+#
+# Regenerate only when missing or older than the installed release: cf is a
+# Node CLI and costs ~0.2s per run, too much to pay on every shell start.
+# Compare against mise's resolved install dir, not $commands[cf]: that is a shim
+# symlinked to the mise binary, so it would track mise upgrades instead of cf's.
+if (( $+commands[cf] )); then
+  cf_install=${MISE_DATA_DIR:-$HOME/.local/share/mise}/installs/npm-cf/latest
+  if [[ ! -s $PERSONAL_COMP_DIR/_cf || ${cf_install:A} -nt $PERSONAL_COMP_DIR/_cf ]]; then
+    cf complete zsh >| $PERSONAL_COMP_DIR/_cf
+  fi
+  unset cf_install
+fi
+
 ## Terraform
 #
 if (( $+commands[terraform] )); then

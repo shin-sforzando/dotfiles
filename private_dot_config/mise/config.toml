@@ -26,6 +26,9 @@ node = "lts"
 "npm:@playwright/mcp" = { version = "latest", trust_policy_excludes = ["@playwright/mcp", "playwright", "playwright-core"] }
 "npm:@playwright/cli" = { version = "latest", trust_policy_excludes = ["@playwright/cli", "playwright", "playwright-core"] }
 "npm:commitizen" = "latest"
+# Cloudflare CLI: distributed only via npm (no Homebrew formula). Updates come
+# from mise, so do not use `cf self-update`, which would fight mise's install dir.
+"npm:cf" = "latest"
 # Moved off Homebrew: that formula pulls in its own node, which then shadowed
 # the node pinned here in every shell that never sources .zshrc.
 "npm:markdownlint-cli2" = "latest"
