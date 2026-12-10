@@ -651,9 +651,14 @@ def generate(cfg: Config, prompt: str, schema: dict | None = None) -> dict:
 FIXED_TAGS = ("daily", "ambient-context")
 KEBAB_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 ITALIC_RE = re.compile(r"(?<![\w*])\*([^*\s][^*]*?)\*(?!\w)")
+# Obsidian ends a tag only at whitespace or ASCII punctuation other than
+# "_", "-" and "/"; Japanese, including "、" and "（", keeps the tag going.
+TAG_END = r"""[\s!-,.:-@\[-^`{-~]"""
 # "#1082" is not an Obsidian tag (tags need a non-digit), so issue numbers
 # stay bare; escaping only some of them is what split "PR \#1" from "PR#1".
-TAG_LIKE_RE = re.compile(r"(^|\s)#(?=[^\s#])(?![0-9]+(?![0-9A-Za-z_/-]))")
+# "#7をClose" is a tag, though, because the digits run into Japanese.
+TAG_LIKE_RE = re.compile(rf"(^|\s)#(?=[^\s#])(?![0-9]+(?:{TAG_END}|$))")
+TAG_END_RE = re.compile(TAG_END)
 BARE_URL_RE = re.compile(r"(?<![<(])(https?://[^\s<>()（）「」。、]+)")
 AUTOLINK_RE = re.compile(r"<(https?://[^\s<>]+|[\w.+-]+@[\w-]+(?:\.[\w-]+)+)>")
 # markdownlint MD034 flags bare e-mail addresses as well as bare URLs.
@@ -803,6 +808,11 @@ def _github_ref(match: re.Match, polish: Polish) -> str:
     elif len(seen) == 1:
         chosen = next(iter(seen))
     else:
+        # GH_REF_RE consumed any "\#" clean_text added, so an unlinked label
+        # needs it back or "#7を確認" turns into a tag.
+        after = match.string[match.end() : match.end() + 1]
+        if after and not TAG_END_RE.match(after):
+            label = label.replace("#", "\\#")
         return label
     kind = seen.get(chosen) or ("pull" if label_kind == "PR" else "issues")
     return f"[{label}](https://github.com/{chosen}/{kind}/{number})"

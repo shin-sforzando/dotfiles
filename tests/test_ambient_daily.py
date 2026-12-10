@@ -412,6 +412,9 @@ class NormalizeTest(unittest.TestCase):
     def test_clean_text(self):
         self.assertEqual(ad.clean_text("a\n  **b**  *c*"), "a b c")
         self.assertEqual(ad.clean_text("PR #1082 と #tag"), "PR #1082 と \\#tag")
+        self.assertEqual(ad.clean_text("PR #1082、#5) と [PR #6](u)"), "PR \\#1082、#5) と [PR #6](u)")
+        self.assertEqual(ad.clean_text("PR #7をClose"), "PR \\#7をClose")
+        self.assertEqual(ad.clean_text("PR #1472/1482"), "PR \\#1472/1482")
         self.assertEqual(ad.clean_text("見た https://e.com/x。"), "見た <https://e.com/x>。")
         self.assertEqual(ad.clean_text("[x](https://e.com) <https://e.org>"), "[x](https://e.com) <https://e.org>")
         self.assertEqual(ad.clean_text("[[Flipples]] と [[壊れ"), "Flipples と 壊れ")
@@ -1296,7 +1299,8 @@ class LinkAndWordingTest(unittest.TestCase):
             self.polished("Issue puritysb/AgentDeck#544"),
             "[Issue #544](https://github.com/puritysb/AgentDeck/issues/544)",
         )
-        self.assertEqual(self.polished("PR invented/repo#7を確認"), "PR #7を確認")
+        self.assertEqual(self.polished("PR invented/repo#7を確認"), "PR \\#7を確認")
+        self.assertEqual(self.polished("PR invented/repo#7 を確認"), "PR #7 を確認")
         self.assertEqual(self.polished("approve #8"), "approve #8")
         self.assertEqual(self.polished("#tag"), "\\#tag")
 

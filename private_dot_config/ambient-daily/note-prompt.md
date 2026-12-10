@@ -41,7 +41,8 @@ Your answer is JSON that a script renders into Markdown, so write content only a
 - Summarize sensitive content (health, finance, family, personal messages) at the category level without details.
 - Wrap a project, person or topic in `[[...]]` only when it names a note in the vault titles or one of its aliases, spelled exactly as listed.
   Never link anything that has no note.
-- Write a GitHub issue or pull request as `Issue owner/repo#123` or `PR owner/repo#123` when the input shows its repository, otherwise as `Issue #123` or `PR #123`.
+- Write a GitHub issue or pull request as `Issue owner/repo#123` or `PR owner/repo#123` only when the input shows its repository.
+  Otherwise leave the number out and name it by what it is about (`依存更新のPRをマージ`), because a number without its repository leads nowhere.
 - Prefer tags from the vault list, spelled exactly as listed.
   Create a new tag only when nothing there fits, in lowercase English kebab-case.
   Do not use `daily` or `ambient-context`.
