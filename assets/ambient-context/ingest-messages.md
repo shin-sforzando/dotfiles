@@ -4,7 +4,8 @@ Precision beats completeness.
 
 **How to read the input:**
 
-- Each `## HH:MM–HH:MM · App · Window title` heading is one stretch of attention on a message surface.
+- Each `## HH:MM-HH:MM · App · Window title` heading is one stretch of attention on a message surface.
+  The input separates the two times with an en dash (U+2013); every range you write uses the ASCII hyphen, as shown throughout this prompt.
   The timeline below lists every heading of the day, including ones whose bodies are in other files; use it to place times.
 - Body lines are accessibility-tree scrape in visual order: subject lines, senders, previews and fragments of bodies, deduplicated across the day.
   Treat them like OCR.

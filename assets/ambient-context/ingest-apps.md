@@ -3,8 +3,9 @@ Other LLMs read your output to learn what was worked on, which tools appeared, a
 
 **How to read the input:**
 
-- Each `## HH:MM–HH:MM · App · Window title` heading is one stretch of attention.
+- Each `## HH:MM-HH:MM · App · Window title` heading is one stretch of attention.
   Headings alone are the timeline; read them all first.
+  The input separates the two times with an en dash (U+2013); every range you write uses the ASCII hyphen, as shown throughout this prompt.
 - A `file:` line is the exact path of the document behind the block.
   Cite it in preference to quoting fragments.
 - A block whose body is only `routed: websites` or `routed: messages` was a web page or a message surface.
@@ -53,11 +54,14 @@ ends with HH:MM-HH:MM.>
 - Copy both ends of every range verbatim from headings: the start is the start time of the first heading the claim covers, the end is the end time of the last one.
   Never round, estimate or interpolate a time (`20:00`, `01:30`) and never invent one that no heading shows.
   The app rejects the whole output when either end falls in a gap between captured blocks, and the capture has gaps of a few minutes even during continuous work.
+- Never shorten a range to a single time, even for a one-minute block or a single received message: write the full range of the heading, such as `メールを受信した 16:16-16:18`, not `メールを受信した 16:16`.
+  A line ending in one time, or a summary line with no time at all, rejects the whole output just like a hidden range.
 - Put the time range at the end of the line after one half-width space, never inside a sentence and never touching Japanese text: write `重複を削除して解消した 13:21-13:22`, not `削除し13:21-13:22に解消した`.
   The app finds ranges with a word-boundary match, kana or kanji touching the digits hide the range, and one hidden range rejects the whole output.
 - One line is one cited claim, not one sentence.
   When a claim takes several sentences, keep them on one line ending with the range, or give every line its own range; never continue a claim on a line without one.
 - Before answering, check every non-heading line in the three files ends with a space and `HH:MM-HH:MM` (optionally followed by a file: reference), and fix any that do not.
+  A lone `HH:MM` fails this check; turn it into the range of the heading it came from.
   Then check that each start time appears as a heading's start and each end time as a heading's end in the timeline; replace any that do not with the nearest heading time inside the range.
 - Summarize sensitive content (health, finance, family, personal messages) at the category level without reproducing details.
   Mail and chat pages reach this file through the browser blocks above.

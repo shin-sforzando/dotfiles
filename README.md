@@ -129,8 +129,9 @@ lefthook install
 chezmoi apply
 # b. Agent tab: connect Claude Code (model claude-sonnet-5, effort medium) and
 #    leave the daily schedule empty; ambient-daily asks for the KB at 06:00 itself.
-# c. Agent tab prompt editor: replace ingest-apps and ingest-messages with the
-#    file of the same name in assets/ambient-context/ (editing through the app
+# c. Agent tab prompt editor: replace ingest-apps, ingest-messages and
+#    ingest-websites with the file of the same name in assets/ambient-context/
+#    (editing through the app
 #    validates the prompt and records it in the Ledger, which copying the file
 #    would skip). Leave every other prompt at the bundled default.
 # d. Run it once, then allow AmbientDaily to access the Documents folder and

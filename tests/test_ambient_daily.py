@@ -552,6 +552,14 @@ class CategoryTest(unittest.TestCase):
         self.assertEqual(len(cats), 8)
         self.assertIn("移動中", err.getvalue())
 
+    def test_category_line_with_lookalike_separator_is_logged(self):
+        # U+30FB looks like the U+00B7 separator, and an IME produces it by default
+        text = CATEGORIES_MD + "- 移動 ・ #495057 ・ Commuting\n"
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            cats = ad.read_categories_text(text)
+        self.assertEqual(len(cats), 8)
+        self.assertIn("- 移動 ・ #495057 ・ Commuting", err.getvalue())
+
     def test_category_change_changes_hash(self):
         blocks = ad.parse_timeline(APPS_MD)
         before = ad.input_hash("t", blocks, "kb", "", ad.categories_text(self.cats))
@@ -1245,6 +1253,25 @@ class LinkAndWordingTest(unittest.TestCase):
         self.assertEqual(self.glossary.redundant_tags, [("git", "github")])
         self.assertEqual(self.glossary.no_link, {"List"})
         self.assertIn("敬称", self.glossary.text)
+
+    def test_glossary_line_that_does_not_parse_is_logged(self):
+        text = "## Guidance\n\n- 敬称は「さん」\n\n## Replace\n\n- `サーバ` -> `サーバー`\n\n## Redundant tags\n\n- `git` → `github`\n"
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            glossary = ad.parse_glossary(text)
+        self.assertEqual(glossary.replace, [])
+        self.assertEqual(glossary.redundant_tags, [])
+        logged = err.getvalue()
+        self.assertIn("- `サーバ` -> `サーバー`", logged)
+        self.assertIn("- `git` → `github`", logged)
+        # Guidance is prose for the prompt, never parsed
+        self.assertNotIn("敬称", logged)
+
+    def test_shipped_config_files_parse_without_warnings(self):
+        config = ROOT / "private_dot_config/ambient-daily"
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            ad.read_categories_text((config / "categories.md").read_text(encoding="utf-8"))
+            ad.parse_glossary((config / "glossary.md").read_text(encoding="utf-8"))
+        self.assertEqual(err.getvalue(), "")
 
     def test_vocabulary_maps_aliases_and_drops_shared_names(self):
         with tempfile.TemporaryDirectory() as tmp:

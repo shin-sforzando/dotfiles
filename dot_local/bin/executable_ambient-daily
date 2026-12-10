@@ -423,6 +423,11 @@ class Glossary:
     no_link: set[str] = field(default_factory=set)
 
 
+# Sections whose items are parsed, with the operator each item must use; any
+# other section (Guidance) is prose that only goes into the prompt.
+GLOSSARY_SECTION_OPS = {"replace": "→", "tag synonyms": "→", "redundant tags": "with", "no link": None}
+
+
 def parse_glossary(text: str) -> Glossary:
     glossary = Glossary(text=text.strip())
     section = ""
@@ -430,17 +435,22 @@ def parse_glossary(text: str) -> Glossary:
         if line.startswith("## "):
             section = line[3:].strip().lower()
             continue
-        match = GLOSSARY_ITEM_RE.match(line)
-        if not match:
+        if section not in GLOSSARY_SECTION_OPS or not line.startswith("- "):
             continue
-        left, op, right = match.groups()
-        if section == "replace" and op == "→":
+        match = GLOSSARY_ITEM_RE.match(line)
+        if not match or match.group(2) != GLOSSARY_SECTION_OPS[section]:
+            # A look-alike arrow or separator would otherwise drop the rule
+            # without a trace, and the note would just keep the old spelling.
+            log(f"glossary: ignored {line!r} in {section!r}; write it as the section's other lines")
+            continue
+        left, _, right = match.groups()
+        if section == "replace":
             glossary.replace.append((left, right))
-        elif section == "tag synonyms" and op == "→":
+        elif section == "tag synonyms":
             glossary.tag_synonyms[left] = right
-        elif section == "redundant tags" and op == "with":
+        elif section == "redundant tags":
             glossary.redundant_tags.append((left, right))
-        elif section == "no link" and not op:
+        else:
             glossary.no_link.add(left)
     # Longest first, so "Arduino Uno Q" is replaced before any shorter entry.
     glossary.replace.sort(key=lambda pair: -len(pair[0]))
@@ -490,7 +500,13 @@ def read_categories_text(text: str) -> list[Category]:
     categories: list[Category] = []
     for line in text.splitlines():
         match = CATEGORY_ITEM_RE.match(line)
-        if not match or match.group(1) in [c.name for c in categories]:
+        if not match:
+            if line.startswith("- "):
+                # The separator is U+00B7 with a space on each side; the IME's
+                # U+30FB looks the same and would drop the category silently.
+                log(f"categories: ignored {line!r}; write it as `- 名前 · #色 · 定義` with U+00B7 separators")
+            continue
+        if match.group(1) in [c.name for c in categories]:
             continue
         if not CATEGORY_NAME_RE.match(match.group(1)):
             log(f"categories: ignored {match.group(1)!r}; a name must be two Japanese characters")

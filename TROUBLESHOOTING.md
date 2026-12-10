@@ -833,6 +833,27 @@ for w in $(seq 40 48); do ~/.local/bin/ambient-daily --week "2026-W$w"; done
 ~/.local/bin/ambient-daily --month 2026-10
 ```
 
+### 表記の規則
+
+アプリもスクリプトも、時刻と区切りを正規表現で読む。見た目が同じ別の文字が 1 つ混ざるだけで、行ごと読み落とされるか出力全体が不合格になるので、プロンプトと設定ファイルでは次の表記だけを使う。
+
+| 用途 | 使う文字 | 混ざりやすい別の文字 |
+|---|---|---|
+| 時刻の範囲 `HH:MM-HH:MM` | ASCII ハイフン（U+002D） | en dash（U+2013）、全角ハイフン（U+FF0D）、`〜` |
+| 項目の区切り ` · ` | 中点（U+00B7）と前後の半角スペース | 全角中黒（U+30FB、日本語入力の既定）、半角中黒（U+FF65） |
+| 用語集の置き換え `` `A` → `B` `` | 矢印（U+2192） | `->`、`=>` |
+
+- Ambient Context の入力（`Days/<日付>/apps.md` などの見出し）だけは en dash で範囲を書く。アプリ側の仕様なので、プロンプトでは例をすべてハイフンで書き、入力が en dash であることを文章で 1 回だけ伝える。
+- スクリプトは読むときに en dash とハイフンの両方を受け付け、書くときはハイフンにそろえる。
+- `categories.md` と `glossary.md`（Replace・Tag synonyms・Redundant tags・No link）で形の合わない行は、`categories: ignored …` / `glossary: ignored …` とログに出して無視する。Guidance 節はプロンプトに渡す文章なので対象外。
+
+```bash
+# Every look-alike in the prompts and config files (prints nothing when clean)
+grep -n -E '[0-9]{2}:[0-9]{2}[–－〜][0-9]{2}:[0-9]{2}| ・ | ･ |`[^`]+` (->|=>) `' \
+  ~/.local/share/chezmoi/assets/ambient-context/*.md \
+  ~/.local/share/chezmoi/private_dot_config/ambient-daily/*.md
+```
+
 ### Daily Noteに書き込まれない
 
 **症状**: 朝になっても `Daily/YYYY-MM-DD.md` の「Ambient Context」節ができない、または更新されない
@@ -885,14 +906,21 @@ launchctl kickstart "gui/$(id -u)/jp.co.sforzando.ambient-daily"
 - Ambient Context が起動していない（`control.sock` に繋がらない）
 - KB 作成の取り込みが不合格になった。
   アプリは時刻を `\b\d\d:\d\d-\d\d:\d\d\b` で探し、Rust の正規表現では仮名・漢字も単語文字なので、`削除し13:21-13:22に` のように日本語にくっついた時刻は見つからず、出力全体が不合格になる
+- 範囲が 1 つの時刻に縮んだ行（`メールを受信した 16:16`、`· 1m · 15:12 ·`）や、時刻のない要約行が 1 行でもあると、同じく出力全体が不合格になる。
+  開始と終了が同じでも `15:48-15:48` と書けば通る。
+  モデルの出力は毎回変わるため、同じ日が何度も続けて落ちることがある（2026-12-08 は `ingest-apps` で 2 回、`ingest-websites` で 1 回落ちた）
+- `ingest-apps` が通っても、続く `ingest-websites` が落ちれば KB は使えない。
+  `manifest.md` の `ingest_*.disposition` のどれか 1 つでも `rejected` なら対象になる
 
 **診断:**
 
 ```bash
+# Ledger はファイル名が「実行した日」、manifest は「対象の日」。対象日から追うなら manifest を見る
+grep -n 'disposition' ~/Documents/Ambient\ Context/KB/2026-12-08/manifest.md
 grep -n 'rejected' ~/Documents/Ambient\ Context/Ledger/*.md
 ls ~/Library/Application\ Support/com.0x0000007a.ambientcontext/rejected/
 
-# 改修版プロンプトが反映されていれば、何も出力されない（ingest-websites ほかは標準のまま）
+# 改修版プロンプトが反映されていれば、何も出力されない（ingest-apps・ingest-messages・ingest-websites 以外は標準のまま）
 diff -r ~/Library/Application\ Support/com.0x0000007a.ambientcontext/prompts/ \
   ~/.local/share/chezmoi/assets/ambient-context/ -x .markdownlint-cli2.jsonc
 ```
@@ -900,8 +928,10 @@ diff -r ~/Library/Application\ Support/com.0x0000007a.ambientcontext/prompts/ \
 **解決方法:**
 
 - Ambient Context を起動しておく。
-- Agent タブで `ingest-apps` と `ingest-messages` を `assets/ambient-context/` の同名ファイルに置き換える。
+- Agent タブで `ingest-apps`・`ingest-messages`・`ingest-websites` を `assets/ambient-context/` の同名ファイルに置き換える。
   次の実行で、`rejected` が残っている日は作り直しが強制される。
+- 待たずに作り直すなら `~/.local/bin/ambient-daily --date <日付> --force`。
+  それでも落ちるのはモデルの出力が毎回変わるためで、もう一度実行すれば通ることが多い
 
 ### 「unbalanced ambient-context markers」で失敗する
 
