@@ -1,0 +1,36 @@
+name: Retry jobs without a runner
+
+# GitHub Actions has no job-level retry, and a job that never got a runner cannot
+# retry itself. Re-run such jobs from outside once the original run finishes.
+on:
+  workflow_run:
+    workflows: [Test chezmoi]
+    types: [completed]
+
+permissions:
+  actions: write
+
+jobs:
+  rerun:
+    # Cap at 3 attempts so a sustained runner outage does not loop forever
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Re-run jobs that never got a runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          # runner_id 0 with no steps marks a job GitHub gave up on before it ran.
+          # Real test failures are left alone: re-running them only hides the bug.
+          stranded=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs" \
+            --jq '[.jobs[] | select(.conclusion != "success" and .runner_id == 0 and (.steps | length) == 0)] | length')
+          if [ "$stranded" -eq 0 ]; then
+            echo "No job lacked a runner; leaving the failure as is."
+            exit 0
+          fi
+          echo "Re-running failed jobs of run $RUN_ID ($stranded job(s) never got a runner)."
+          gh run rerun "$RUN_ID" --failed

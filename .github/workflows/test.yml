@@ -13,6 +13,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    # A healthy run finishes in under a minute; cap a hung step so it fails fast
+    # instead of burning the 6-hour default. This does not bound queue time.
+    timeout-minutes: 10
 
     steps:
       - name: Checkout
