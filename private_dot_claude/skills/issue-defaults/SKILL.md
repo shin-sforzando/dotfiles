@@ -7,6 +7,15 @@ description: Use when creating a GitHub Issue — applies the maintainer's perso
 
 Apply all rules unless the user explicitly overrides a value.
 
+**The repository's own rules win.** Before creating the issue, read the repository's
+`CLAUDE.md` (and `CONTRIBUTING.md` if present). Wherever it defines the title language,
+prefix, labels, assignee, or any other value below, follow it instead of this skill, and
+apply the rules here only to what it leaves unspecified.
+
+- Why: these are cross-repository fallbacks; a repository that writes its own convention
+  (e.g. Japanese titles) has decided for its own audience, and the global default must not
+  silently override that
+
 For the Pull Request side, see `pr-defaults`.
 
 ## 1. Title type & label

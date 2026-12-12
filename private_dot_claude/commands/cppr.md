@@ -22,6 +22,11 @@ This is the personal replacement for `/commit-commands:commit-push-pr`:
 same commit/push/PR flow, plus it applies the maintainer's PR rule — the PR inherits the
 **source issue's assignee, labels, and milestone** (Priority is Issue-only and not inherited).
 
+**The repository's own rules win.** Read the repository's `CLAUDE.md` (and
+`CONTRIBUTING.md` if present) before starting. Wherever it defines branch names, commit
+messages, the PR title, labels, assignee, or body wording, follow it instead of the
+defaults below.
+
 Based on the above changes:
 
 1. **Confirm the target checkout before any git operation.** If `$ARGUMENTS` names a
@@ -52,10 +57,13 @@ Based on the above changes:
 7. Create the PR, carrying those values over and closing the issue:
 
    ```bash
-   gh pr create --assignee <logins> --label <labels> --milestone "<title>" \
+   gh pr create --title "<title>" --assignee <logins> --label <labels> --milestone "<title>" \
      --body "... To close #<N> ..."
    ```
 
+   - Always pass `--title`: with a single commit `gh pr create` would otherwise reuse the
+     commit subject (`:shortcode:` emoji, commit language). Use the repository's title rule
+     if it has one, else the `pr-defaults` format (`feat: ✨ ...` / `fix: 🐛 ...`).
    - Include a closing keyword for the source issue in the body (e.g. `To close #<N>`).
    - If the source issue has **no** milestone, omit `--milestone`.
    - If any value could not be applied at create time, fix it up with

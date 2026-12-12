@@ -7,6 +7,21 @@ description: Use when opening a GitHub Pull Request — routes to the /cppr comm
 
 For the Issue side, see `issue-defaults`.
 
+**The repository's own rules win.** Read the repository's `CLAUDE.md` (and
+`CONTRIBUTING.md` if present) first. Wherever it defines the PR title, labels, assignee, or
+body wording, follow it instead of this skill; the rules here fill in only what it leaves
+unspecified.
+
+## 0. Title
+
+Unless the repository defines its own title rule, follow the same title format as
+`issue-defaults` (`feat: ✨ ...` / `fix: 🐛 ...`, Unicode emoji). Always pass `--title`
+explicitly.
+
+- Why: with a single commit, `gh pr create` falls back to that commit's subject, which uses
+  `:shortcode:` emoji and the commit's language — not necessarily what the repository wants
+  for its PR titles
+
 ## 1. Use `/cppr` for the normal flow
 
 `/cppr` does branch → commit → push → PR in one pass and already applies every rule below.
