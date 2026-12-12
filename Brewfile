@@ -377,6 +377,9 @@ if OS.mac?
   # Native screenshots, recording, annotation, and editing from the menu bar
   cask "snapzy"
 
+  # System monitor for the menu bar
+  cask "stats"
+
   # Inspect macOS installer packages
   cask "suspicious-package"
 
